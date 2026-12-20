@@ -12,6 +12,32 @@
 (#81)本无可测注入通道,且随 #90 GDI 删除而消亡。其余 %TEMP% 脚本维持
 不入库,不作为回归门。
 
+## smoke241-heic.ps1(#241 HEIC 手机静图首期端到端冒烟与峰值内存实测)
+
+```powershell
+pwsh -NoProfile -File smoke\smoke241-heic.ps1 -SamplesDir <dir> [-Exe <path>]
+```
+
+`-Exe` 缺省按 `$PSScriptRoot` 相对解析到仓库 `target\release\riviv.exe`(无硬编码
+盘符路径);`-SamplesDir` 指向包含首期 8 份公开验收样本的外部目录(第三方样本
+不入库,缺省返回退出码 2 `MISSING SAMPLES`)。S0 前置门检测任意在跑 `riviv`
+进程即直接报告退出(退出码 3,绝不强杀已有进程);每次运行在 `%TEMP%` 下创建
+唯一隔离目录 `riviv-241-smoke-<pid>-<8位随机hex>`,写入 `appdata=0`、`x=120`、
+`y=120`、`wide=900`、`high=600`、`maximized=0`、背景 `(8,8,8)`、`icm=1`、
+`renderer=warp`、`check_for_updates_on_startup=0`、`preload_next=0`、
+`cache_last=0`,不读写用户配置,逐项用 `-dump-viewport` 执行 **10 项必测检查**
+(任一必测样本缺失均明确计 FAIL,杜绝误绿):
+- 7 份应显示样本(`iphone_13_pro_max.HEIC`/`HMD_Nokia_8.3_5G.heif`/`IMG_5195.HEIC`
+  竖向单次旋转、`3B_HEIC_SDR.heic`/`C001.heic`/`C043.heic`/`MIAF001.heic` 横向)
+  退出码 0、非背景像素 > 1000 且外接框宽高比方向正确,同时采样并打印各样张的
+  `PeakWorkingSet64` / `PeakPagedMemorySize64`;
+- `C044.heic` 与截断坏 HEIC 文件用户级拒绝(退出码 0、零弹窗、空画布 `nonBg=0`);
+- `stdin:` 管道输入 `C001.heic` 经同一嗅探与解码路径显示。
+
+全绿(10/10)时仅删除本次创建且经核验位于 `%TEMP%` 下的目录(`-LiteralPath`),
+失败保留目录与 stderr 日志备查。人工桌面交互 QA 清单(启动显示/拖放换图/Ctrl+O/
+坏图拒绝/关闭及 HDR 目视边界)见 [`docs/spikes/s-heic.md` §5](../docs/spikes/s-heic.md)。
+
 ## smoke237-trusted-update.ps1(#237 更新下载+验签+安装信任锚,PR #238)
 
 ```powershell

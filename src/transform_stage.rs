@@ -158,6 +158,12 @@ pub(crate) enum TransformStage {
     /// declaration). AC surface only — this stage never pairs with
     /// [`OutputSurface::Legacy`]. Draw wiring = #156.
     GpuEffectP3ToScRgb,
+    /// Direct linear scRGB HDR output (ADR 0011, #241 ISO 21496-1 gain
+    /// map): an `F16ScRgbHdr` master already holds linear BT.709/scRGB
+    /// halves (1.0 = SDR white, >1.0 = HDR highlights, <0.0 = wide
+    /// gamut) and draws directly into the FP16 `AcScRgb` swapchain
+    /// without SDR-gamma ColorManagement or clamping effects.
+    HdrScRgbDirect,
     /// The OS owns the display transform (auto color management):
     /// riviv's sRGB output is already correct. Stage 1 is unaffected.
     DwmAcm,
@@ -276,6 +282,21 @@ pub(crate) fn desired_output(
                 },
             },
         },
+        // Linear scRGB HDR master (ADR 0011, #241): legal ONLY on
+        // hardware with the AC scRGB face. WARP and non-AC states
+        // fold to Legacy/None here and `display_arm` answers
+        // `WideBlank` while the window re-derives back to the SDR base
+        // (never draw linear >1.0 scRGB halves onto a BGRA8 UNORM face).
+        ContentSpace::F16ScRgbHdr => match (backend, ac) {
+            (Backend::Hardware, AcState::On) => DesiredOutput {
+                surface: OutputSurface::AcScRgb,
+                stage: TransformStage::HdrScRgbDirect,
+            },
+            _ => DesiredOutput {
+                surface: OutputSurface::Legacy,
+                stage: TransformStage::None,
+            },
+        },
     }
 }
 
@@ -299,6 +320,10 @@ pub(crate) enum DisplayArm {
     P3ToSrgb,
     P3ToDisplay,
     P3ToScRgb,
+    /// Direct linear FP16 scRGB pass on `OutputSurface::AcScRgb` for
+    /// `ContentSpace::F16ScRgbHdr` (ADR 0011): zero ColorManagement,
+    /// zero `[0, 1]` SDR clamping effects.
+    ScRgbDirect,
     WideBlank,
 }
 
@@ -476,6 +501,7 @@ pub(crate) fn arm_master_space(arm: DisplayArm) -> ContentSpace {
         DisplayArm::P3ToSrgb | DisplayArm::P3ToDisplay | DisplayArm::P3ToScRgb => {
             ContentSpace::F16P3
         }
+        DisplayArm::ScRgbDirect => ContentSpace::F16ScRgbHdr,
         DisplayArm::Direct | DisplayArm::WideBlank | DisplayArm::SrgbToDisplay => {
             ContentSpace::Srgb
         }
@@ -580,6 +606,17 @@ pub(crate) fn display_arm(
                 }
             }
         },
+        ContentSpace::F16ScRgbHdr => {
+            if backend == Backend::Hardware
+                && ac == AcState::On
+                && !ac_surface_latched
+                && stack_face == OutputSurface::AcScRgb
+            {
+                DisplayArm::ScRgbDirect
+            } else {
+                DisplayArm::WideBlank
+            }
+        }
     }
 }
 
@@ -620,10 +657,16 @@ pub(crate) fn pass_shape(backend: Backend, arm: DisplayArm, chain: EffectChain) 
             PassShape::TwoStage
         }
         DisplayArm::Direct | DisplayArm::WideBlank => PassShape::Direct,
+        // `ScRgbDirect` uses a linear two-stage pass whose second stage
+        // is ONLY the `CLSID_D2D1ColorMatrix` SDR white-level scale
+        // (`sdr_white_nits / 80.0`, `CLAMP_OUTPUT = FALSE`, alpha unscaled)
+        // onto the `AcScRgb` FP16 swapchain, bypassing SDR-gamma
+        // ColorManagement and user display effects (Sharpen/WB/Contrast).
         DisplayArm::SrgbToDisplay
         | DisplayArm::P3ToSrgb
         | DisplayArm::P3ToDisplay
-        | DisplayArm::P3ToScRgb => PassShape::TwoStage,
+        | DisplayArm::P3ToScRgb
+        | DisplayArm::ScRgbDirect => PassShape::TwoStage,
     }
 }
 
@@ -711,6 +754,13 @@ pub(crate) enum ContentSpace {
     /// its bookkeeping; #155 wired the gate and Stage 1's destination
     /// selection.
     F16P3,
+    /// Linear BT.709/scRGB HDR master (ADR 0011, #241 ISO 21496-1 gain
+    /// map): minted ONLY through `PixelFrame::from_f16_halves_hdr` when
+    /// an active HDR display has positive headroom (`activeColorMode == 2`,
+    /// hardware backend, AC surface unlatched). 8 B/px RGBA f16 halves
+    /// where 1.0 = SDR reference white, > 1.0 = HDR highlights, and
+    /// < 0.0 = wide-gamut colors outside BT.709.
+    F16ScRgbHdr,
 }
 
 /// The L1 master's per-input gate (ADR 0003 D1): an image earns the
@@ -805,6 +855,11 @@ pub(crate) struct OutputFingerprint {
     pub(crate) backend: Backend,
     pub(crate) surface: OutputSurface,
     pub(crate) policy: OutputPolicy,
+    /// HDR SDR-white scaling factor in milli-units of 80 nits (e.g.
+    /// `2750` = 220 nit = `2.75×`) when `stage == HdrScRgbDirect`;
+    /// normalized to `0` on every non-HDR stage so narrow/P3/WARP
+    /// fingerprints stay bit-identical.
+    pub(crate) hdr_white_mscale: u16,
 }
 
 /// The output level's cache key (D5): a monotonic generation plus the
@@ -864,6 +919,7 @@ pub(crate) fn profile_hash(bytes: &[u8]) -> u64 {
 // The spec's own signature, like `display_arm` above it: each term names
 // the input its ratchet or decision owns — collapsing them into a struct
 // would hide exactly that mapping.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fingerprint_for(
     backend: Backend,
@@ -875,13 +931,41 @@ pub(crate) fn fingerprint_for(
     ac_surface_latched: bool,
     chain: EffectChain,
 ) -> OutputFingerprint {
+    fingerprint_for_with_hdr_white(
+        backend,
+        query,
+        degraded_latched,
+        profile_bytes,
+        ac,
+        content_class,
+        ac_surface_latched,
+        chain,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fingerprint_for_with_hdr_white(
+    backend: Backend,
+    query: DisplayProfileQuery,
+    degraded_latched: bool,
+    profile_bytes: Option<&[u8]>,
+    ac: AcState,
+    content_class: ContentSpace,
+    ac_surface_latched: bool,
+    chain: EffectChain,
+    hdr_white_mscale: u16,
+) -> OutputFingerprint {
     let desired = desired_output(backend, query, ac, content_class);
     let surface = clamped_surface(backend, query, ac, content_class, ac_surface_latched);
     // The stage term: the AC fold-back also rewrites the wide stage word
     // (the scRGB arm cannot run on the legacy face it folded to); the
     // narrow latch clamps the rest through effective_stage as before.
     let stage = if desired.surface == OutputSurface::AcScRgb && surface == OutputSurface::Legacy {
-        wide_legacy_stage(query)
+        match content_class {
+            ContentSpace::F16ScRgbHdr => TransformStage::None,
+            _ => wide_legacy_stage(query),
+        }
     } else {
         effective_stage(desired.stage, degraded_latched)
     };
@@ -889,11 +973,26 @@ pub(crate) fn fingerprint_for(
     // inherited) — the exclusion is a decision-table row, so the
     // fingerprint folds it in here: on WARP every chain state produces
     // the identical output and must fingerprint identically (a WARP
-    // toggle mints no generation).
-    let chain = if backend == Backend::Warp {
+    // toggle mints no generation). Same for direct HDR scRGB output:
+    // SDR-gamma display effects are bypassed to preserve >1.0 headroom.
+    let chain = if backend == Backend::Warp || stage == TransformStage::HdrScRgbDirect {
         EffectChain::default()
     } else {
         chain
+    };
+    // Track OS SDR white-level scale on every `AcScRgb` output stage
+    // (`HdrScRgbDirect` and `GpuEffectP3ToScRgb`): in Windows HDR active mode,
+    // DWM treats FP16 scRGB 1.0 as 80 nits, so both stages scale by
+    // `sdr_white_nits / 80` and must mint a fresh generation when the OS SDR
+    // brightness slider moves. On ACM-SDR (WCG-only), the caller passes 0 so
+    // `GpuEffectP3ToScRgb` keeps mscale=0; Legacy stages always normalize to 0.
+    let hdr_white_mscale = if matches!(
+        stage,
+        TransformStage::HdrScRgbDirect | TransformStage::GpuEffectP3ToScRgb
+    ) {
+        hdr_white_mscale
+    } else {
+        0
     };
     OutputFingerprint {
         stage,
@@ -906,6 +1005,7 @@ pub(crate) fn fingerprint_for(
             quality: RenderQuality::Best,
             chain,
         },
+        hdr_white_mscale,
     }
 }
 
@@ -1016,6 +1116,7 @@ mod tests {
                 quality: RenderQuality::Best,
                 chain: EffectChain::default(),
             },
+            hdr_white_mscale: 0,
         }
     }
 
@@ -2856,5 +2957,245 @@ mod tests {
         assert_eq!(EffectChain::from_config(0, 0, -10).contrast, -10);
         assert_eq!(EffectChain::from_config(0, 0, 300).contrast, 10);
         assert_eq!(EffectChain::from_config(0, 0, -300).contrast, -10);
+    }
+
+    #[test]
+    fn hdr_scrgb_cells_only_run_direct_on_hw_ac_and_never_clamp_or_draw_on_legacy() {
+        use AcState::*;
+        use Backend::*;
+        use ContentSpace::F16ScRgbHdr;
+        use DisplayArm::*;
+        use OutputSurface::*;
+
+        let chain_on = EffectChain::from_config(5, 3, 4);
+
+        for query in all_queries() {
+            // Hardware + AC On -> AcScRgb + HdrScRgbDirect.
+            assert_eq!(
+                desired_output(Hardware, query, On, F16ScRgbHdr),
+                DesiredOutput {
+                    surface: AcScRgb,
+                    stage: TransformStage::HdrScRgbDirect
+                }
+            );
+            assert_eq!(
+                clamped_surface(Hardware, query, On, F16ScRgbHdr, false),
+                AcScRgb
+            );
+            assert_eq!(
+                clamped_surface(Hardware, query, On, F16ScRgbHdr, true),
+                Legacy
+            );
+            assert_eq!(
+                display_arm(
+                    Hardware,
+                    query,
+                    On,
+                    F16ScRgbHdr,
+                    false,
+                    false,
+                    false,
+                    AcScRgb
+                ),
+                ScRgbDirect
+            );
+            // Wide effect latch does NOT kill ScRgbDirect (no CM effect graph).
+            assert_eq!(
+                display_arm(Hardware, query, On, F16ScRgbHdr, true, false, true, AcScRgb),
+                ScRgbDirect
+            );
+            // Unreconciled Legacy face or latched AC surface -> WideBlank (never draw linear >1.0 to BGRA8).
+            assert_eq!(
+                display_arm(
+                    Hardware,
+                    query,
+                    On,
+                    F16ScRgbHdr,
+                    false,
+                    false,
+                    false,
+                    Legacy
+                ),
+                WideBlank
+            );
+            assert_eq!(
+                display_arm(
+                    Hardware,
+                    query,
+                    On,
+                    F16ScRgbHdr,
+                    false,
+                    true,
+                    false,
+                    AcScRgb
+                ),
+                WideBlank
+            );
+
+            // AC Off / Unknown or WARP -> Legacy + None, display_arm = WideBlank.
+            for ac in [Off, Unknown] {
+                assert_eq!(
+                    desired_output(Hardware, query, ac, F16ScRgbHdr),
+                    DesiredOutput {
+                        surface: Legacy,
+                        stage: TransformStage::None
+                    }
+                );
+                assert_eq!(
+                    display_arm(
+                        Hardware,
+                        query,
+                        ac,
+                        F16ScRgbHdr,
+                        false,
+                        false,
+                        false,
+                        AcScRgb
+                    ),
+                    WideBlank
+                );
+            }
+            for ac in [Off, On, Unknown] {
+                assert_eq!(
+                    desired_output(Warp, query, ac, F16ScRgbHdr),
+                    DesiredOutput {
+                        surface: Legacy,
+                        stage: TransformStage::None
+                    }
+                );
+                assert_eq!(
+                    display_arm(Warp, query, ac, F16ScRgbHdr, false, false, false, AcScRgb),
+                    WideBlank
+                );
+            }
+
+            // Fingerprint normalizes SDR user effects on HdrScRgbDirect and folds stage to None when AC-latched.
+            let fp_hdr_empty = fingerprint_for(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                F16ScRgbHdr,
+                false,
+                EffectChain::default(),
+            );
+            let fp_hdr_chain = fingerprint_for(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                F16ScRgbHdr,
+                false,
+                chain_on,
+            );
+            assert_eq!(fp_hdr_empty, fp_hdr_chain);
+            assert_eq!(fp_hdr_empty.stage, TransformStage::HdrScRgbDirect);
+            assert_eq!(fp_hdr_empty.surface, AcScRgb);
+
+            // Fingerprint tracks hdr_white_mscale on every AcScRgb stage
+            // (`HdrScRgbDirect` and `GpuEffectP3ToScRgb` when HDR is active,
+            // so moving the OS SDR white slider mints a new output_gen), while
+            // normalizing it to 0 on Legacy/WARP/AC-latched stages (and on
+            // ACM-SDR where the caller passes 0).
+            let fp_hdr_80 = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                F16ScRgbHdr,
+                false,
+                EffectChain::default(),
+                1000,
+            );
+            let fp_hdr_220 = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                F16ScRgbHdr,
+                false,
+                chain_on,
+                2750,
+            );
+            assert_ne!(fp_hdr_80, fp_hdr_220);
+            assert_eq!(fp_hdr_80.hdr_white_mscale, 1000);
+            assert_eq!(fp_hdr_220.hdr_white_mscale, 2750);
+
+            let fp_p3_acm_sdr = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                ContentSpace::F16P3,
+                false,
+                EffectChain::default(),
+                0,
+            );
+            let fp_p3_hdr_220 = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                ContentSpace::F16P3,
+                false,
+                EffectChain::default(),
+                2750,
+            );
+            assert_eq!(fp_p3_acm_sdr.hdr_white_mscale, 0);
+            assert_eq!(fp_p3_hdr_220.hdr_white_mscale, 2750);
+            assert_ne!(
+                fp_p3_acm_sdr, fp_p3_hdr_220,
+                "P3ToScRgb must distinguish ACM-SDR (mscale=0) from HDR active (mscale=2750)"
+            );
+
+            let fp_srgb_220 = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                ContentSpace::Srgb,
+                false,
+                EffectChain::default(),
+                2750,
+            );
+            assert_eq!(
+                fp_srgb_220.hdr_white_mscale, 0,
+                "Legacy sRGB stage must never carry hdr_white_mscale"
+            );
+
+            let fp_latched = fingerprint_for_with_hdr_white(
+                Hardware,
+                query,
+                false,
+                None,
+                On,
+                F16ScRgbHdr,
+                true,
+                EffectChain::default(),
+                2750,
+            );
+            assert_eq!(fp_latched.stage, TransformStage::None);
+            assert_eq!(fp_latched.surface, Legacy);
+            assert_eq!(fp_latched.hdr_white_mscale, 0);
+        }
+
+        // ScRgbDirect uses PassShape::TwoStage (linear ColorMatrix white-level
+        // scale only) regardless of whether SDR display effects are enabled.
+        assert_eq!(
+            pass_shape(Hardware, ScRgbDirect, EffectChain::default()),
+            PassShape::TwoStage
+        );
+        assert_eq!(
+            pass_shape(Hardware, ScRgbDirect, chain_on),
+            PassShape::TwoStage
+        );
+        assert_eq!(arm_master_space(ScRgbDirect), F16ScRgbHdr);
     }
 }

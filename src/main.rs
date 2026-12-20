@@ -107,6 +107,7 @@ mod filemgmt;
 mod fit;
 mod frame;
 mod gpu;
+mod heic;
 mod icm;
 mod ini;
 mod jumpto_dlg;

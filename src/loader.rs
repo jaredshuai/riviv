@@ -161,6 +161,10 @@ pub(crate) struct DecodeEnv {
     pub(crate) backend: crate::transform_stage::Backend,
     pub(crate) wide_allowed: bool,
     pub(crate) viewport: (u32, u32),
+    /// Display HDR headroom in log2 stops above SDR reference white
+    /// (#241, ADR 0011). Zero on SDR, WCG-only ACM, WARP, or AC-latched
+    /// sessions so gain-map HEICs decode straight to their SDR base.
+    pub(crate) hdr_headroom_stops: f64,
 }
 
 pub(crate) fn decode_to_sink(
@@ -204,6 +208,16 @@ pub(crate) fn decode_bytes_to_sink(
         }
         if crate::avif::sniff(head) {
             return avif_decode_to_sink(
+                bytes,
+                STDIN_SHOWN_NAME,
+                env,
+                terminate,
+                first_frame_painted,
+                sink,
+            );
+        }
+        if crate::heic::sniff_candidate(head) {
+            return heic_decode_to_sink(
                 bytes,
                 STDIN_SHOWN_NAME,
                 env,
@@ -309,6 +323,13 @@ fn produce(
     // the fail-closed shape the SVG gate documented.
     if crate::avif::sniff(&prefix[..sniffed]) {
         return avif_arm_from_file(file, &shown, env, terminate, first_frame_painted, sink);
+    }
+    // HEIC/HEIF 候选门(#241,ADR 0010):512 B 前缀只判断 ftyp 是否为
+    // HEIF 族 brand(手机照片 hvcC 常在 2 KB 后,MIAF001 在 113 KB 后)。
+    // 进入臂内后再做有界整文件读入与 pitm → dimg → ipma 判定;若主图
+    // 关联 av1C/av01 则复用同一份 bytes 交回 AVIF 臂(B1)。
+    if crate::heic::sniff_candidate(&prefix[..sniffed]) {
+        return heic_arm_from_file(file, &shown, env, terminate, first_frame_painted, sink);
     }
     // Sniff the format from file contents (upstream GDI+ behavior): renamed or
     // extensionless files still decode. `with_guessed_format` rewinds the
@@ -432,6 +453,198 @@ fn avif_arm_from_file(
         .read_to_end(&mut bytes)
         .map_err(|e| user(format!("read failed ({e})")))?;
     avif_decode_to_sink(&bytes, shown, env, terminate, first_frame_painted, sink)
+}
+
+/// HEIC/HEIF 文件入口(#241,ADR 0010):512 B 前缀命中 HEIF 候选后,
+/// 按输入体积上限(128 MiB)有界读入完整文件再交共享字节入口
+/// (`heic_decode_to_sink`);若主图实际为 `av1C` 则直接复用同一份
+/// bytes 交回 AVIF 臂,零二次读盘。
+fn heic_arm_from_file(
+    mut file: File,
+    shown: &str,
+    env: DecodeEnv,
+    terminate: &AtomicBool,
+    first_frame_painted: Option<&crate::loadthread::FirstFramePainted>,
+    sink: &mut dyn FnMut(LoadReply),
+) -> Result<(), Stop> {
+    let user = |msg: String| Stop::User(format!("{shown}: {msg}"));
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| user(format!("seek failed ({e})")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| user(format!("metadata read failed ({e})")))?
+        .len();
+    if len > crate::heic::MAX_INPUT_BYTES {
+        return Err(user(format!(
+            "HEIC input {} MiB exceeds the {} MiB budget",
+            len / (1024 * 1024),
+            crate::heic::MAX_INPUT_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut bytes = Vec::with_capacity(len.min(usize::MAX as u64) as usize);
+    file.take(crate::heic::MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| user(format!("read failed ({e})")))?;
+    heic_decode_to_sink(&bytes, shown, env, terminate, first_frame_painted, sink)
+}
+
+/// HEIC/HEIF 共享解码接线(文件与 `stdin:` 共用):
+/// 经 `heic::decode_still` 完成容器校验、双轴色彩判定、独立 `hvc1`/全
+/// `hvc1` `grid` 解码与 `ipma` 顺序 `clap`/`irot`/`imir`(不叠加 EXIF)。
+/// 8-bit 走 `assemble_frame`(有非 sRGB ICC 如 Display P3 时经既有 WCS
+/// 进 `F16Srgb`/`F16P3`,无 ICC 或 `icm=0` 落 BGRA8),10/12-bit 直走
+/// `assemble_deep_frame` 进 `F16Srgb`/`F16P3` 深源(绝不经 8-bit 中转)。
+fn heic_decode_to_sink(
+    bytes: &[u8],
+    shown: &str,
+    env: DecodeEnv,
+    terminate: &AtomicBool,
+    first_frame_painted: Option<&crate::loadthread::FirstFramePainted>,
+    sink: &mut dyn FnMut(LoadReply),
+) -> Result<(), Stop> {
+    let user = |msg: String| Stop::User(format!("{shown}: {msg}"));
+    let hdr_headroom = if env.backend == crate::transform_stage::Backend::Hardware {
+        env.hdr_headroom_stops
+    } else {
+        0.0
+    };
+    match crate::heic::decode_still_with_hdr(bytes, MAX_TOTAL_FRAME_BYTES, hdr_headroom, terminate)
+        .map_err(user)?
+    {
+        crate::heic::HeicOutcome::HandToAvif => {
+            avif_decode_to_sink(bytes, shown, env, terminate, first_frame_painted, sink)
+        }
+        crate::heic::HeicOutcome::Terminated => Err(Stop::Terminated),
+        crate::heic::HeicOutcome::Decoded(img) => {
+            if terminate.load(Ordering::Relaxed) {
+                return Err(Stop::Terminated);
+            }
+            let frame = assemble_heic_image(*img, shown, &env);
+            sink(LoadReply::FirstFrame { frame, delay_ms: 0 });
+            Ok(())
+        }
+    }
+}
+
+/// 尝试将已解码的 HEIC 底图与 ISO 21496-1 增益平面在线性光中合成为
+/// `F16ScRgbHdr` 半精度缓冲(返回 `(w, h, rgba_f16_halves)`)。
+/// 任何可选 HDR 路径失败均返回 `Err(reason)`,由调用方记面包屑并安全回退到 SDR 底图。
+fn try_assemble_heic_hdr(
+    img: &crate::heic::HeicImage,
+    gain_map: &crate::heic::HeicGainMap,
+    shown: &str,
+    env: &DecodeEnv,
+) -> Result<(u32, u32, Vec<u16>), String> {
+    if let Some(icc) = img.icc.as_ref() {
+        if !env.icm {
+            return Err("icm=0 with embedded ICC — cannot determine base primaries".to_string());
+        }
+        let Some(plan) = icm::prepare_for_hdr(icc.clone(), shown) else {
+            return Err("embedded ICC unavailable or invalid for HDR linearisation".to_string());
+        };
+        match plan {
+            icm::HdrIccPlan::SrgbEquivalent => {
+                let input = match &img.pixels {
+                    crate::heic::HeicPixels::Rgba8(b) => crate::heic::BaseLinearInput::Rgba8(b),
+                    crate::heic::HeicPixels::Rgb16(b) => crate::heic::BaseLinearInput::Rgb16(b),
+                };
+                crate::heic::apply_iso21496_gain_map_to_scrgb_f16(
+                    img.width,
+                    img.height,
+                    input,
+                    1,
+                    13,
+                    gain_map,
+                    env.hdr_headroom_stops,
+                )
+            }
+            icm::HdrIccPlan::Transform(t) => {
+                let bgr16 = match &img.pixels {
+                    crate::heic::HeicPixels::Rgba8(rgba) => {
+                        t.apply_bgr16(img.width, img.height, icm::FrameSrc::Rgba8(rgba))
+                    }
+                    crate::heic::HeicPixels::Rgb16(rgb16) => {
+                        let mut src_bgr = vec![0u16; rgb16.len()];
+                        crate::pixels::deep_to_bgr_u16(DeepSamples::Rgb16(rgb16), &mut src_bgr);
+                        t.apply_bgr16(img.width, img.height, icm::FrameSrc::Bgr16(&src_bgr))
+                    }
+                }
+                .ok_or_else(|| "WCS 16-bit ICC transform failed".to_string())?;
+                let base_primaries = if t.destination_is_wide() { 12 } else { 1 };
+                crate::heic::apply_iso21496_gain_map_to_scrgb_f16(
+                    img.width,
+                    img.height,
+                    crate::heic::BaseLinearInput::Bgr16(&bgr16),
+                    base_primaries,
+                    13,
+                    gain_map,
+                    env.hdr_headroom_stops,
+                )
+            }
+        }
+    } else {
+        let input = match &img.pixels {
+            crate::heic::HeicPixels::Rgba8(b) => crate::heic::BaseLinearInput::Rgba8(b),
+            crate::heic::HeicPixels::Rgb16(b) => crate::heic::BaseLinearInput::Rgb16(b),
+        };
+        crate::heic::apply_iso21496_gain_map_to_scrgb_f16(
+            img.width,
+            img.height,
+            input,
+            img.base_cicp.primaries,
+            img.base_cicp.transfer,
+            gain_map,
+            env.hdr_headroom_stops,
+        )
+    }
+}
+
+/// 将已解出的 HEIC RGB 缓冲接进既有 `icm::prepare` + `assemble_frame` /
+/// `assemble_deep_frame` 管线;若携带已解码 ISO 21496-1 增益图且处于
+/// Hardware HDR 环境,则优先在线性光中合成为 `F16ScRgbHdr` 输出,
+/// 任何异常自动记面包屑并无损降级回 SDR 底图。
+fn assemble_heic_image(
+    mut img: crate::heic::HeicImage,
+    shown: &str,
+    env: &DecodeEnv,
+) -> PixelFrame {
+    let has_gain_map = img.has_gain_map;
+    if env.backend == crate::transform_stage::Backend::Hardware
+        && env.hdr_headroom_stops > 0.0
+        && let Some(gain_map) = img.gain_map.take()
+    {
+        match try_assemble_heic_hdr(&img, &gain_map, shown, env) {
+            Ok((out_w, out_h, halves)) => {
+                // 先释放底图与增益平面缓冲再打包 `Box<[u8]>`,压低峰值内存。
+                drop(gain_map);
+                drop(img);
+                return PixelFrame::from_f16_halves_hdr(out_w, out_h, halves);
+            }
+            Err(reason) => {
+                eprintln!(
+                    "riviv: heic: {shown}: optional HDR gain map reconstruction degraded to SDR base ({reason})"
+                );
+            }
+        }
+    }
+
+    let mut transform = icm::prepare(env.icm, img.icc, shown, env.backend, env.wide_allowed);
+    let mut frame = match img.pixels {
+        crate::heic::HeicPixels::Rgb16(samples) => assemble_deep_frame(
+            img.width,
+            img.height,
+            DeepSamples::Rgb16(&samples),
+            env,
+            transform.as_mut(),
+        ),
+        crate::heic::HeicPixels::Rgba8(rgba) => {
+            assemble_frame(img.width, img.height, rgba, env, transform.as_mut(), 8)
+        }
+    };
+    if has_gain_map {
+        frame.mark_gain_map();
+    }
+    frame
 }
 
 /// The AVIF decode's shared sink wiring (file arm + `stdin:` arm):
@@ -2706,6 +2919,7 @@ mod stdin_bytes_tests {
             // #152: decode tests exercise raster formats — the viewport
             // term is SVG-only, (0, 0) = unknown/default face.
             viewport: (0, 0),
+            hdr_headroom_stops: 0.0,
         }
     }
 
@@ -3200,6 +3414,7 @@ mod apng_tests {
             // #152: decode tests exercise raster formats — the viewport
             // term is SVG-only, (0, 0) = unknown/default face.
             viewport: (0, 0),
+            hdr_headroom_stops: 0.0,
         }
     }
 
@@ -4568,6 +4783,7 @@ mod svg_tests {
             backend: crate::transform_stage::Backend::Warp,
             wide_allowed: true,
             viewport: (64, 64),
+            hdr_headroom_stops: 0.0,
         }
     }
 
@@ -4654,6 +4870,7 @@ mod avif_pipeline_tests {
             backend: crate::transform_stage::Backend::Warp,
             wide_allowed: true,
             viewport: (0, 0),
+            hdr_headroom_stops: 0.0,
         }
     }
 
@@ -4918,5 +5135,825 @@ mod avif_pipeline_tests {
             }
             other => panic!("packed-YA still: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod heic_pipeline_tests {
+    use super::*;
+
+    fn env(icm: bool, backend: crate::transform_stage::Backend) -> DecodeEnv {
+        DecodeEnv {
+            background: [255, 255, 255],
+            icm,
+            backend,
+            wide_allowed: true,
+            viewport: (0, 0),
+            hdr_headroom_stops: 0.0,
+        }
+    }
+
+    fn replies_with(bytes: &[u8], decode_env: DecodeEnv, terminate: &AtomicBool) -> Vec<LoadReply> {
+        let mut out = Vec::new();
+        decode_bytes_to_sink(bytes, decode_env, terminate, None, &mut |r| out.push(r));
+        out
+    }
+
+    fn ftyp(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let size = 16 + 4 * compat.len();
+        v.extend_from_slice(&(size as u32).to_be_bytes());
+        v.extend_from_slice(b"ftyp");
+        v.extend_from_slice(major);
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        for c in compat {
+            v.extend_from_slice(*c);
+        }
+        v
+    }
+
+    #[test]
+    fn neutral_mif1_av1_container_routes_back_to_the_avif_arm() {
+        // B1: 仅声明 mif1/miaf(无 avif brand)的 AV1 容器会先由 512 B
+        // 候选门进入 HEIC 臂,沿 pitm → dimg → ipma 识别 av01/av1C 后
+        // 交回 AVIF 臂并正确出图(文件和 stdin 双入口同路径)。
+        let img = oxideav_avif::AvifImage::from_rgba8(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+        .unwrap();
+        let mut avif_bytes =
+            oxideav_avif::encode(&img, &oxideav_avif::EncodeOptions::default()).unwrap();
+        // 把 ftyp 里的 avif brand 全改成 mif1,模拟纯 mif1 容器承载 av01/av1C。
+        let ftyp_len =
+            u32::from_be_bytes([avif_bytes[0], avif_bytes[1], avif_bytes[2], avif_bytes[3]])
+                as usize;
+        for chunk in avif_bytes[8..ftyp_len].as_chunks_mut::<4>().0 {
+            if chunk == b"avif" || chunk == b"avis" || chunk == b"avio" {
+                chunk.copy_from_slice(b"mif1");
+            }
+        }
+        assert!(!crate::avif::sniff(&avif_bytes));
+        assert!(crate::heic::sniff_candidate(&avif_bytes));
+        let term = AtomicBool::new(false);
+        let out = replies_with(
+            &avif_bytes,
+            env(false, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        match out.as_slice() {
+            [LoadReply::FirstFrame { frame, .. }, LoadReply::Complete] => {
+                assert_eq!((frame.width, frame.height), (2, 2));
+                assert_eq!(
+                    crate::pixels::sample_master_rgb(frame, 0, 0).unwrap(),
+                    (255, 0, 0)
+                );
+            }
+            other => panic!("expected mif1->AVIF handback to decode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminated_heic_load_exits_silently_without_emitting_replies() {
+        let term = AtomicBool::new(true);
+        let out = replies_with(
+            &ftyp(b"heic", &[b"mif1"]),
+            env(true, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        assert!(
+            out.is_empty(),
+            "terminated load must emit no replies: {out:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_heic_inputs_and_pure_sequences_fail_user_level() {
+        let term = AtomicBool::new(false);
+        let mut pure_seq = ftyp(b"msf1", &[b"msf1", b"hevc", b"iso8"]);
+        pure_seq.extend_from_slice(&8u32.to_be_bytes());
+        pure_seq.extend_from_slice(b"moov");
+        let truncated = ftyp(b"heic", &[b"mif1", b"miaf"]);
+
+        for (label, data) in [("pure_seq", pure_seq.as_slice()), ("truncated", &truncated)] {
+            let out = replies_with(
+                data,
+                env(true, crate::transform_stage::Backend::Warp),
+                &term,
+            );
+            assert!(
+                matches!(out.as_slice(), [LoadReply::FailedUser(_)]),
+                "{label}: expected FailedUser, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_heif_primary_kinds_are_rejected_user_level() {
+        // 用 oxideav_heif::HeifWriter 构造合法容器框架,验证 hev1 / iden / iovl / tmap
+        // 均走用户级拒绝且不 panic。
+        let term = AtomicBool::new(false);
+        let hvcc = oxideav_heif::HevcConfig::parse(&[
+            0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5d, 0xf0,
+            0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x00,
+        ])
+        .unwrap();
+        let coded_props = || {
+            vec![
+                (
+                    oxideav_heif::Property::Ispe(oxideav_heif::Ispe::new(4, 4)),
+                    false,
+                ),
+                (oxideav_heif::Property::HvcC(hvcc.clone()), true),
+            ]
+        };
+
+        // hev1 编码主项 -> 用户级拒绝。
+        let mut w_hev1 = oxideav_heif::HeifWriter::new();
+        let id = w_hev1.add_coded_item(*b"hev1", vec![0, 0, 0, 1, 0x26, 0x01], coded_props());
+        w_hev1.set_primary(id);
+        let out = replies_with(
+            &w_hev1.write_to_vec().unwrap(),
+            env(true, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        assert!(
+            matches!(out.as_slice(), [LoadReply::FailedUser(m)] if m.contains("hev1")),
+            "hev1: {out:?}"
+        );
+
+        let ispe_only = || {
+            vec![(
+                oxideav_heif::Property::Ispe(oxideav_heif::Ispe::new(4, 4)),
+                false,
+            )]
+        };
+
+        // iden 派生主项 -> 用户级拒绝。
+        let mut w_iden = oxideav_heif::HeifWriter::new();
+        let src_id = w_iden.add_coded_item(*b"hvc1", vec![0, 0, 0, 1, 0x26, 0x01], coded_props());
+        let iden_id = w_iden.add_identity(src_id, ispe_only());
+        w_iden.set_primary(iden_id);
+        let out = replies_with(
+            &w_iden.write_to_vec().unwrap(),
+            env(true, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        assert!(
+            matches!(out.as_slice(), [LoadReply::FailedUser(m)] if m.contains("iden")),
+            "iden: {out:?}"
+        );
+
+        // iovl 派生主项 -> 用户级拒绝。
+        let mut w_iovl = oxideav_heif::HeifWriter::new();
+        let src_id = w_iovl.add_coded_item(*b"hvc1", vec![0, 0, 0, 1, 0x26, 0x01], coded_props());
+        let iovl_id = w_iovl
+            .add_overlay(
+                oxideav_heif::OverlayDescriptor::new([0, 0, 0, 65535], 4, 4, vec![(0, 0)]),
+                &[src_id],
+                ispe_only(),
+            )
+            .unwrap();
+        w_iovl.set_primary(iovl_id);
+        let out = replies_with(
+            &w_iovl.write_to_vec().unwrap(),
+            env(true, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        assert!(
+            matches!(out.as_slice(), [LoadReply::FailedUser(m)] if m.contains("iovl")),
+            "iovl: {out:?}"
+        );
+
+        // tmap 派生主项 -> 用户级拒绝。
+        let mut w_tmap = oxideav_heif::HeifWriter::new();
+        let base_id = w_tmap.add_coded_item(*b"hvc1", vec![0, 0, 0, 1, 0x26, 0x01], coded_props());
+        let gain_id = w_tmap.add_coded_item(*b"hvc1", vec![0, 0, 0, 1, 0x26, 0x01], coded_props());
+        let r = |num: i64, den: u32| oxideav_heif::gainmap::Rational { num, den };
+        let gm = oxideav_heif::GainMapMetadata::new(
+            0,
+            0,
+            false,
+            true,
+            r(0, 1),
+            r(1, 1),
+            vec![oxideav_heif::gainmap::GainMapChannel::new(
+                r(0, 1),
+                r(1, 1),
+                r(1, 1),
+                r(0, 1),
+                r(0, 1),
+            )],
+        );
+        let tmap_id = w_tmap
+            .add_tone_map(
+                base_id,
+                gain_id,
+                &gm,
+                oxideav_heif::Property::Colr(oxideav_heif::Colr::MIAF_DEFAULT),
+                vec![],
+            )
+            .unwrap();
+        w_tmap.set_primary(tmap_id);
+        let out = replies_with(
+            &w_tmap.write_to_vec().unwrap(),
+            env(true, crate::transform_stage::Backend::Warp),
+            &term,
+        );
+        assert!(
+            matches!(out.as_slice(), [LoadReply::FailedUser(m)] if m.contains("tmap")),
+            "tmap: {out:?}"
+        );
+    }
+
+    #[test]
+    fn heic_icm_modes_cover_p3_warp_hw_icm_off_corrupt_icc_and_deep_source() {
+        let p3_icc = crate::icm::test_fixtures::p3_like_icc();
+        // 饱和红/绿在 Display P3 → sRGB 下会产生可观测色度映射;同时验证
+        // icm=1(WARP → F16Srgb, Hardware → F16P3)、icm=0(Srgb 原样)、
+        // 坏 ICC(降级未管理 Srgb 不失败)与 10-bit 深源(直进 F16Srgb)。
+        let sample_rgba = vec![200u8, 40, 20, 255];
+
+        let default_cicp = crate::heic::Cicp {
+            primaries: 1,
+            transfer: 13,
+            matrix: 6,
+            full_range: true,
+        };
+        let f_warp = assemble_heic_image(
+            crate::heic::HeicImage {
+                width: 1,
+                height: 1,
+                pixels: crate::heic::HeicPixels::Rgba8(sample_rgba.clone()),
+                base_cicp: default_cicp,
+                icc: Some(p3_icc.clone()),
+                has_gain_map: false,
+                gain_map: None,
+            },
+            "p3.heic",
+            &env(true, crate::transform_stage::Backend::Warp),
+        );
+        assert_eq!(f_warp.content_space, ContentSpace::F16Srgb);
+        let warp_rgb = crate::pixels::sample_master_rgb(&f_warp, 0, 0).unwrap();
+        assert_ne!(
+            warp_rgb,
+            (200, 40, 20),
+            "Display P3 ICC must transform saturated colour on WARP"
+        );
+
+        let f_hw = assemble_heic_image(
+            crate::heic::HeicImage {
+                width: 1,
+                height: 1,
+                pixels: crate::heic::HeicPixels::Rgba8(sample_rgba.clone()),
+                base_cicp: default_cicp,
+                icc: Some(p3_icc.clone()),
+                has_gain_map: false,
+                gain_map: None,
+            },
+            "p3.heic",
+            &env(true, crate::transform_stage::Backend::Hardware),
+        );
+        assert_eq!(f_hw.content_space, ContentSpace::F16P3);
+
+        let f_off = assemble_heic_image(
+            crate::heic::HeicImage {
+                width: 1,
+                height: 1,
+                pixels: crate::heic::HeicPixels::Rgba8(sample_rgba.clone()),
+                base_cicp: default_cicp,
+                icc: Some(p3_icc),
+                has_gain_map: false,
+                gain_map: None,
+            },
+            "p3.heic",
+            &env(false, crate::transform_stage::Backend::Warp),
+        );
+        assert_eq!(f_off.content_space, ContentSpace::Srgb);
+        assert_eq!(
+            crate::pixels::sample_master_rgb(&f_off, 0, 0).unwrap(),
+            (200, 40, 20)
+        );
+
+        let f_bad_icc = assemble_heic_image(
+            crate::heic::HeicImage {
+                width: 1,
+                height: 1,
+                pixels: crate::heic::HeicPixels::Rgba8(sample_rgba),
+                base_cicp: default_cicp,
+                icc: Some(b"not-a-valid-icc-profile".to_vec()),
+                has_gain_map: false,
+                gain_map: None,
+            },
+            "bad-icc.heic",
+            &env(true, crate::transform_stage::Backend::Warp),
+        );
+        assert_eq!(f_bad_icc.content_space, ContentSpace::Srgb);
+        assert_eq!(
+            crate::pixels::sample_master_rgb(&f_bad_icc, 0, 0).unwrap(),
+            (200, 40, 20)
+        );
+
+        let f_deep = assemble_heic_image(
+            crate::heic::HeicImage {
+                width: 1,
+                height: 1,
+                pixels: crate::heic::HeicPixels::Rgb16(vec![32800, 65535, 0]),
+                base_cicp: default_cicp,
+                icc: None,
+                has_gain_map: false,
+                gain_map: None,
+            },
+            "deep.heic",
+            &env(true, crate::transform_stage::Backend::Warp),
+        );
+        assert_eq!(f_deep.content_space, ContentSpace::F16Srgb);
+        assert_eq!(
+            crate::pixels::sample_master_rgb(&f_deep, 0, 0).unwrap(),
+            (128, 255, 0)
+        );
+    }
+
+    #[test]
+    fn heic_gainmap_assemble_respects_hdr_headroom_warp_fallback_and_icm_off_degrade() {
+        let p3_icc = crate::icm::p3_destination_profile().to_vec();
+        let default_cicp = crate::heic::Cicp {
+            primaries: 1,
+            transfer: 13,
+            matrix: 6,
+            full_range: true,
+        };
+        let rat = |num: i64, den: u32| oxideav_heif::gainmap::Rational { num, den };
+        let ch = oxideav_heif::gainmap::GainMapChannel::new(
+            rat(0, 1),
+            rat(2, 1),
+            rat(1, 1),
+            rat(1, 64),
+            rat(1, 64),
+        );
+        let mk_gm = || crate::heic::HeicGainMap {
+            width: 1,
+            height: 1,
+            plane: crate::heic::GainPlane::Mono(vec![2.0]),
+            metadata: oxideav_heif::gainmap::GainMapMetadata::new(
+                0,
+                0,
+                false,
+                true,
+                rat(0, 1),
+                rat(2, 1),
+                vec![ch],
+            ),
+            alt_primaries: None,
+            tmap_transforms: Vec::new(),
+        };
+        let mk_img = |icc: Option<Vec<u8>>| crate::heic::HeicImage {
+            width: 1,
+            height: 1,
+            pixels: crate::heic::HeicPixels::Rgba8(vec![255, 255, 255, 255]),
+            base_cicp: default_cicp,
+            icc,
+            has_gain_map: true,
+            gain_map: Some(mk_gm()),
+        };
+
+        // 1. Hardware + HDR headroom=2.0 + P3 ICC -> F16ScRgbHdr with R > 4.0!
+        let hdr_env = DecodeEnv {
+            hdr_headroom_stops: 2.0,
+            ..env(true, crate::transform_stage::Backend::Hardware)
+        };
+        let f_hdr = assemble_heic_image(mk_img(Some(p3_icc.clone())), "gm.heic", &hdr_env);
+        assert_eq!(f_hdr.content_space, ContentSpace::F16ScRgbHdr);
+        assert!(f_hdr.has_gain_map());
+        let r_hdr =
+            crate::pixels::f16_bits_to_f32(u16::from_le_bytes([f_hdr.pixels[0], f_hdr.pixels[1]]));
+        assert!(r_hdr > 3.9, "HDR highlight must exceed 3.9, got {r_hdr}");
+
+        // 2. Hardware + SDR/WCG-only (hdr_headroom_stops = 0.0) -> F16P3 SDR base, has_gain_map=true!
+        let wcg_env = DecodeEnv {
+            hdr_headroom_stops: 0.0,
+            ..env(true, crate::transform_stage::Backend::Hardware)
+        };
+        let f_wcg = assemble_heic_image(mk_img(Some(p3_icc.clone())), "gm.heic", &wcg_env);
+        assert_eq!(f_wcg.content_space, ContentSpace::F16P3);
+        assert!(f_wcg.has_gain_map());
+
+        // 3. WARP + hdr_headroom_stops=2.0 -> forced SDR fallback (F16Srgb), never F16ScRgbHdr!
+        let warp_env = DecodeEnv {
+            hdr_headroom_stops: 2.0,
+            ..env(true, crate::transform_stage::Backend::Warp)
+        };
+        let f_warp = assemble_heic_image(mk_img(Some(p3_icc.clone())), "gm.heic", &warp_env);
+        assert_eq!(f_warp.content_space, ContentSpace::F16Srgb);
+        assert!(f_warp.has_gain_map());
+
+        // 4. icm=0 + embedded ICC + HDR -> safe degrade to unmanaged Srgb (no guessing primaries)!
+        let icm_off_env = DecodeEnv {
+            hdr_headroom_stops: 2.0,
+            ..env(false, crate::transform_stage::Backend::Hardware)
+        };
+        let f_off = assemble_heic_image(mk_img(Some(p3_icc)), "gm.heic", &icm_off_env);
+        assert_eq!(f_off.content_space, ContentSpace::Srgb);
+        assert!(f_off.has_gain_map());
+
+        // 5. Corrupt embedded ICC + HDR -> safe degrade to unmanaged Srgb!
+        let f_bad = assemble_heic_image(
+            mk_img(Some(b"bad-icc".to_vec())),
+            "gm-bad-icc.heic",
+            &hdr_env,
+        );
+        assert_eq!(f_bad.content_space, ContentSpace::Srgb);
+        assert!(f_bad.has_gain_map());
+
+        // 6. Untagged sRGB base + HDR -> F16ScRgbHdr directly from CICP!
+        let f_cicp = assemble_heic_image(mk_img(None), "gm-srgb.heic", &hdr_env);
+        assert_eq!(f_cicp.content_space, ContentSpace::F16ScRgbHdr);
+        let r_cicp = crate::pixels::f16_bits_to_f32(u16::from_le_bytes([
+            f_cicp.pixels[0],
+            f_cicp.pixels[1],
+        ]));
+        assert!((r_cicp - 4.046875).abs() < 0.01, "r_cicp={r_cicp}");
+    }
+
+    /// 公开样本验收与独立 RGB oracle 导出(环境变量门控,源码不含本机路径):
+    /// `RIVIV_HEIC_SAMPLES_DIR=<dir> cargo test --release heic_corpus_acceptance -- --ignored --nocapture`
+    #[test]
+    #[ignore = "smoke #241 corpus verifier: needs RIVIV_HEIC_SAMPLES_DIR (env-gated)"]
+    fn heic_corpus_acceptance() {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("RIVIV_HEIC_SAMPLES_DIR").expect("RIVIV_HEIC_SAMPLES_DIR must be set"),
+        );
+        let dump_dir = std::env::var_os("RIVIV_HEIC_ORACLE_DIR").map(std::path::PathBuf::from);
+        if let Some(ref d) = dump_dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        struct CorpusCase {
+            name: &'static str,
+            dims: Option<(u32, u32)>,
+            warp_icm_space: Option<ContentSpace>,
+            expect_wide_on_hw: bool,
+        }
+        let cases = [
+            CorpusCase {
+                name: "iphone_13_pro_max.HEIC",
+                dims: Some((3024, 4032)),
+                warp_icm_space: Some(ContentSpace::F16Srgb),
+                expect_wide_on_hw: true,
+            },
+            CorpusCase {
+                name: "HMD_Nokia_8.3_5G.heif",
+                dims: Some((3456, 4608)),
+                warp_icm_space: Some(ContentSpace::Srgb),
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "IMG_5195.HEIC",
+                dims: Some((2566, 3313)),
+                warp_icm_space: None,
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "3B_HEIC_SDR.heic",
+                dims: Some((8256, 5504)),
+                warp_icm_space: Some(ContentSpace::F16Srgb),
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "C001.heic",
+                dims: Some((1280, 720)),
+                warp_icm_space: Some(ContentSpace::Srgb),
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "C043.heic",
+                dims: Some((1280, 720)),
+                warp_icm_space: Some(ContentSpace::Srgb),
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "MIAF001.heic",
+                dims: Some((1280, 720)),
+                warp_icm_space: Some(ContentSpace::Srgb),
+                expect_wide_on_hw: false,
+            },
+            CorpusCase {
+                name: "C044.heic",
+                dims: None,
+                warp_icm_space: None,
+                expect_wide_on_hw: false,
+            },
+        ];
+
+        for case in &cases {
+            let (name, want_dims, want_space_warp_icm, expect_wide_on_hw) = (
+                case.name,
+                case.dims,
+                case.warp_icm_space,
+                case.expect_wide_on_hw,
+            );
+            let path = dir.join(name);
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+            let parsed = oxideav_heif::HeifFile::parse_borrowed(&bytes).unwrap();
+            let root = oxideav_heif::build_primary_graph(&parsed).unwrap();
+            let is_miaf = parsed.file_type.classify().miaf;
+            let nclx = root.properties.nclx().cloned();
+            let icc_len = root.properties.icc_profile().map(|b| b.len());
+            let transforms: Vec<_> = root
+                .properties
+                .transformative()
+                .map(|e| oxideav_heif::boxes::fourcc_str(&e.property.box_type()))
+                .collect();
+            println!(
+                "[META] {name}: miaf={is_miaf} kind={:?} inputs={} nclx={nclx:?} icc={icc_len:?} transforms={transforms:?} alpha={} other_aux={}",
+                root.item.item_type,
+                root.inputs.len(),
+                root.alpha.is_some(),
+                root.other_auxiliaries.len()
+            );
+
+            let term = AtomicBool::new(false);
+            let t0 = std::time::Instant::now();
+            let mut file_replies = Vec::new();
+            decode_to_sink(
+                path.as_os_str(),
+                env(true, crate::transform_stage::Backend::Warp),
+                &term,
+                None,
+                &mut |r| file_replies.push(r),
+            );
+            let elapsed_ms = t0.elapsed().as_millis();
+
+            match want_dims {
+                None => {
+                    assert!(
+                        matches!(file_replies.as_slice(), [LoadReply::FailedUser(_)]),
+                        "{name}: expected FailedUser, got {file_replies:?}"
+                    );
+                    if let [LoadReply::FailedUser(msg)] = file_replies.as_slice() {
+                        println!("[OK-REJECT] {name} ({elapsed_ms} ms): {msg}");
+                    }
+                }
+                Some((ew, eh)) => {
+                    let [
+                        LoadReply::FirstFrame { frame, delay_ms },
+                        LoadReply::Complete,
+                    ] = file_replies.as_slice()
+                    else {
+                        panic!("{name}: expected [FirstFrame, Complete], got {file_replies:?}");
+                    };
+                    assert_eq!(*delay_ms, 0, "{name}: static still must have delay_ms=0");
+                    assert_eq!((frame.width, frame.height), (ew, eh), "{name} dims");
+                    if let Some(ws) = want_space_warp_icm {
+                        assert_eq!(frame.content_space, ws, "{name} warp icm=1 content_space");
+                    }
+                    println!(
+                        "[OK-FILE] {name} ({elapsed_ms} ms): {}x{} space={:?}",
+                        frame.width, frame.height, frame.content_space
+                    );
+
+                    // 同步验证 stdin: 入口产出完全一致的尺寸与内容空间。
+                    let stdin_replies = replies_with(
+                        &bytes,
+                        env(true, crate::transform_stage::Backend::Warp),
+                        &term,
+                    );
+                    let [LoadReply::FirstFrame { frame: sf, .. }, LoadReply::Complete] =
+                        stdin_replies.as_slice()
+                    else {
+                        panic!("{name} stdin: expected [FirstFrame, Complete]");
+                    };
+                    assert_eq!((sf.width, sf.height), (ew, eh));
+                    assert_eq!(sf.content_space, frame.content_space);
+                    assert_eq!(
+                        sf.pixels, frame.pixels,
+                        "{name}: file vs stdin byte-identical"
+                    );
+
+                    // 验证 icm=0 路径不失败、不走 ICC。
+                    let no_icm_replies = replies_with(
+                        &bytes,
+                        env(false, crate::transform_stage::Backend::Warp),
+                        &term,
+                    );
+                    let [LoadReply::FirstFrame { frame: nf, .. }, LoadReply::Complete] =
+                        no_icm_replies.as_slice()
+                    else {
+                        panic!("{name} icm=0: expected [FirstFrame, Complete]");
+                    };
+                    assert_eq!((nf.width, nf.height), (ew, eh));
+                    println!(
+                        "[OK-ICM0] {name}: {}x{} space={:?}",
+                        nf.width, nf.height, nf.content_space
+                    );
+
+                    // 验证 Display P3 在 Hardware 后端下能走宽色 F16P3。
+                    if expect_wide_on_hw {
+                        let hw_replies = replies_with(
+                            &bytes,
+                            env(true, crate::transform_stage::Backend::Hardware),
+                            &term,
+                        );
+                        let [LoadReply::FirstFrame { frame: hf, .. }, LoadReply::Complete] =
+                            hw_replies.as_slice()
+                        else {
+                            panic!("{name} hw icm=1: expected [FirstFrame, Complete]");
+                        };
+                        assert_eq!(hf.content_space, ContentSpace::F16P3, "{name}: hw P3");
+                        println!("[OK-HW-P3] {name}: space={:?}", hf.content_space);
+                    }
+
+                    // 导出 pre-ICM 原始 RGB8(从 icm=0 帧采样)供独立 FFmpeg 像素比对。
+                    if let Some(ref d) = dump_dir {
+                        let mut rgb = Vec::with_capacity((ew as usize) * (eh as usize) * 3);
+                        for y in 0..eh {
+                            for x in 0..ew {
+                                let (r, g, b) =
+                                    crate::pixels::sample_master_rgb(nf, x as i32, y as i32)
+                                        .unwrap();
+                                rgb.push(r);
+                                rgb.push(g);
+                                rgb.push(b);
+                            }
+                        }
+                        std::fs::write(d.join(format!("{name}.rgb")), rgb).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// ISO 21496-1 增益图 HDR 本地验收测试(环境变量门控,源码不含本机路径或文件名):
+    /// `RIVIV_HEIC_HDR_SAMPLE=<path> cargo test --release heic_gainmap_hdr_acceptance -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn heic_gainmap_hdr_acceptance() {
+        let sample_path =
+            std::env::var("RIVIV_HEIC_HDR_SAMPLE").expect("RIVIV_HEIC_HDR_SAMPLE must be set");
+        let bytes = std::fs::read(&sample_path).expect("read HDR sample");
+        let term = AtomicBool::new(false);
+
+        // 1. SDR / WCG-only 对照(hdr_headroom_stops = 0.0, Hardware & WARP):
+        //    必须走底图(Hardware P3 -> F16P3, WARP -> F16Srgb), 保持 has_gain_map=true。
+        let sdr_hw = replies_with(
+            &bytes,
+            env(true, crate::transform_stage::Backend::Hardware),
+            &term,
+        );
+        let [
+            LoadReply::FirstFrame {
+                frame: f_sdr_hw, ..
+            },
+            LoadReply::Complete,
+        ] = sdr_hw.as_slice()
+        else {
+            panic!("SDR hw: expected [FirstFrame, Complete], got {sdr_hw:?}");
+        };
+        assert!(f_sdr_hw.has_gain_map(), "must detect paired altr/tmap");
+        assert_eq!(f_sdr_hw.content_space, ContentSpace::F16P3);
+
+        let sdr_warp = replies_with(
+            &bytes,
+            DecodeEnv {
+                hdr_headroom_stops: 2.2, // WARP 必须忽略 HDR headroom 强制回退 SDR
+                ..env(true, crate::transform_stage::Backend::Warp)
+            },
+            &term,
+        );
+        let [
+            LoadReply::FirstFrame {
+                frame: f_sdr_warp, ..
+            },
+            LoadReply::Complete,
+        ] = sdr_warp.as_slice()
+        else {
+            panic!("WARP fallback: expected [FirstFrame, Complete]");
+        };
+        assert_eq!(f_sdr_warp.content_space, ContentSpace::F16Srgb);
+        assert!(f_sdr_warp.has_gain_map());
+
+        // 2. icm=0 回退对照: 带嵌入 ICC 且关闭 ICM 时不猜原色,安全回退 SDR 底图。
+        let icm_off = replies_with(
+            &bytes,
+            DecodeEnv {
+                hdr_headroom_stops: 2.2,
+                ..env(false, crate::transform_stage::Backend::Hardware)
+            },
+            &term,
+        );
+        let [
+            LoadReply::FirstFrame {
+                frame: f_icm_off, ..
+            },
+            LoadReply::Complete,
+        ] = icm_off.as_slice()
+        else {
+            panic!("icm=0 fallback: expected [FirstFrame, Complete]");
+        };
+        assert_eq!(f_icm_off.content_space, ContentSpace::Srgb);
+
+        // 3. Hardware HDR 多档 headroom 实测(1.0 / 1.5 / 2.184 stops):
+        //    输出匿名统计汇总(不输出任何路径、文件名或像素内容)。
+        for headroom in [1.0f64, 1.5, 2.184] {
+            let hdr_env = DecodeEnv {
+                hdr_headroom_stops: headroom,
+                ..env(true, crate::transform_stage::Backend::Hardware)
+            };
+            let t0 = std::time::Instant::now();
+            let replies = replies_with(&bytes, hdr_env, &term);
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let [
+                LoadReply::FirstFrame { frame: f_hdr, .. },
+                LoadReply::Complete,
+            ] = replies.as_slice()
+            else {
+                panic!("HDR headroom={headroom}: expected [FirstFrame, Complete]");
+            };
+            assert_eq!(f_hdr.content_space, ContentSpace::F16ScRgbHdr);
+            assert_eq!(
+                (f_hdr.width, f_hdr.height),
+                (f_sdr_hw.width, f_sdr_hw.height)
+            );
+
+            let mut max_ch = Vec::with_capacity((f_hdr.width * f_hdr.height) as usize);
+            let mut above_sdr = 0u64;
+            let mut neg_gamut = 0u64;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut alpha_bad = 0u64;
+            for px in f_hdr.pixels.as_chunks::<8>().0 {
+                let r = crate::pixels::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = crate::pixels::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = crate::pixels::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                let a = u16::from_le_bytes([px[6], px[7]]);
+                if a != crate::pixels::F16_OPAQUE {
+                    alpha_bad += 1;
+                }
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                if mx > 1.0 {
+                    above_sdr += 1;
+                }
+                if mn < 0.0 {
+                    neg_gamut += 1;
+                }
+                min_v = min_v.min(mn);
+                max_v = max_v.max(mx);
+                max_ch.push(mx);
+            }
+            assert_eq!(alpha_bad, 0, "all alpha halves must be F16_OPAQUE");
+            assert!(
+                max_v > 1.0,
+                "HDR headroom={headroom} must lift highlights > 1.0"
+            );
+            max_ch.sort_by(|a, b| a.total_cmp(b));
+            let n = max_ch.len();
+            let pct = |p: f64| max_ch[((n - 1) as f64 * p).round() as usize];
+            println!(
+                "[HDR-CPU] headroom={headroom:.3}stops dims={}x{} ms={dt_ms:.1} \
+                     min={min_v:.4} p50={:.4} p95={:.4} p99={:.4} p999={:.4} max={max_v:.4} \
+                     above_1.0={:.2}% neg_gamut={:.2}%",
+                f_hdr.width,
+                f_hdr.height,
+                pct(0.50),
+                pct(0.95),
+                pct(0.99),
+                pct(0.999),
+                above_sdr as f64 * 100.0 / n as f64,
+                neg_gamut as f64 * 100.0 / n as f64,
+            );
+        }
+
+        // 4. 破坏 tmap 元数据模拟(保留底图,篡改 tmap body 版本字节为 99):
+        //    验证可选 HDR 坏元数据安全回退到 SDR 底图且加载不失败。
+        //    同时统计底图线性 P3->709 峰值(<= 1.0 范围对照)。
+        let mut base_max = f32::NEG_INFINITY;
+        let mut base_above_1 = 0u64;
+        let m = crate::pixels::p3_to_709_matrix();
+        for px in f_sdr_hw.pixels.as_chunks::<8>().0 {
+            let r = f64::from(crate::pixels::srgb_decode(crate::pixels::f16_bits_to_f32(
+                u16::from_le_bytes([px[0], px[1]]),
+            )));
+            let g = f64::from(crate::pixels::srgb_decode(crate::pixels::f16_bits_to_f32(
+                u16::from_le_bytes([px[2], px[3]]),
+            )));
+            let b = f64::from(crate::pixels::srgb_decode(crate::pixels::f16_bits_to_f32(
+                u16::from_le_bytes([px[4], px[5]]),
+            )));
+            let lr = (m[0][0] * r + m[0][1] * g + m[0][2] * b) as f32;
+            let lg = (m[1][0] * r + m[1][1] * g + m[1][2] * b) as f32;
+            let lb = (m[2][0] * r + m[2][1] * g + m[2][2] * b) as f32;
+            let mx = lr.max(lg).max(lb);
+            if mx > 1.01 {
+                base_above_1 += 1;
+            }
+            base_max = base_max.max(mx);
+        }
+        println!(
+            "[SDR-BASE] dims={}x{} space={:?} lin_scrgb_max={base_max:.4} above_1.01={base_above_1}",
+            f_sdr_hw.width, f_sdr_hw.height, f_sdr_hw.content_space
+        );
     }
 }

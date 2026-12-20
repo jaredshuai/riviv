@@ -420,18 +420,19 @@ fn next_rand(state: &mut u64, modulus: usize) -> usize {
     (value % modulus as u64) as usize
 }
 
-/// The 12 playable extensions. The first nine match upstream
+/// The 14 playable extensions. The first nine match upstream
 /// `_viv_association_extensions` (viv.c:1136-1147); `apng` is appended
-/// (#108), `svg` after it (#152) and `avif` last (#220 — all
-/// beyond-original decodes, appended past upstream's set like #108's
-/// precedent; without the entry the folder scan, next/prev navigation
-/// and the Everything `ext:` query would all skip the format while
-/// direct opens work — the format must be first-class everywhere,
-/// not just at the open gate).
+/// (#108), `svg` after it (#152), `avif` after it (#220), and `heic` /
+/// `heif` last (#241 — all beyond-original decodes, appended past
+/// upstream's set like #108's precedent; without the entry the folder
+/// scan, next/prev navigation and the Everything `ext:` query would all
+/// skip the format while direct opens work — the format must be
+/// first-class everywhere, not just at the open gate).
 /// pub(crate): the Everything search prefix derives from this table (#114) —
 /// a search must ask for exactly what the playlist can take.
-pub(crate) const EXTENSIONS: [&str; 12] = [
+pub(crate) const EXTENSIONS: [&str; 14] = [
     "bmp", "gif", "ico", "jpeg", "jpg", "png", "tif", "tiff", "webp", "apng", "svg", "avif",
+    "heic", "heif",
 ];
 
 /// ASCII case-insensitive equality — upstream's
@@ -945,6 +946,15 @@ mod tests {
     fn avif_extension_is_a_valid_playlist_path() {
         assert!(is_valid_path(OsStr::new("photo.avif")));
         assert!(is_valid_path(OsStr::new("photo.AVIF")));
+    }
+
+    /// `.heic`/`.heif` 同为可导航扩展名（#241——HEIC 手机静图首期,同一张表)。
+    #[test]
+    fn heic_and_heif_extensions_are_valid_playlist_paths() {
+        assert!(is_valid_path(OsStr::new("IMG_0001.heic")));
+        assert!(is_valid_path(OsStr::new("IMG_0001.HEIC")));
+        assert!(is_valid_path(OsStr::new("photo.heif")));
+        assert!(is_valid_path(OsStr::new("photo.HEIF")));
     }
 
     #[test]

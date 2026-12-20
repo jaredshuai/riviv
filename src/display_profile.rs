@@ -49,11 +49,14 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+use windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER;
+use windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO;
+use windows::Win32::Devices::Display::DISPLAYCONFIG_SDR_WHITE_LEVEL;
 use windows::Win32::Devices::Display::DISPLAYCONFIG_SOURCE_DEVICE_NAME;
 use windows::Win32::Devices::Display::DisplayConfigGetDeviceInfo;
 use windows::Win32::Devices::Display::GetDisplayConfigBufferSizes;
@@ -87,6 +90,105 @@ use crate::transform_stage::AcState;
 use crate::transform_stage::DisplayProfileQuery;
 use crate::transform_stage::DisplayProfileSpace;
 
+/// Read-only HDR output facts sampled from `IDXGIOutput6::GetDesc1()`
+/// on the window's monitor (queried via the live `GpuStack`'s COM
+/// adapter/factory chain — zero `dxgi.dll` static import).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct DxgiHdrOutput {
+    /// True iff `DXGI_OUTPUT_DESC1::ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`.
+    pub(crate) is_hdr_colorspace: bool,
+    /// Rounded display peak luminance in nits (`MaxLuminance`, falling back
+    /// to `MaxFullFrameLuminance` when `MaxLuminance <= 0`). `0` = unknown.
+    pub(crate) max_luminance_nits: u16,
+}
+
+/// Valid range of `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel`
+/// (milli-multiples of 80 nits: 1000 = 80 nits, 20000 = 1600 nits).
+/// Anything below 80 nits or above 1600 nits is treated as invalid so
+/// bogus driver data never drives HDR scaling or headroom.
+pub(crate) const MIN_VALID_SDR_WHITE_MSCALE: u16 = 1000;
+pub(crate) const MAX_VALID_SDR_WHITE_MSCALE: u16 = 20_000;
+
+/// Resolved HDR capability and available headroom of the window's monitor.
+///
+/// Distinct from `AcState`: Windows ACM on SDR (WCG-only, `activeColorMode=1`)
+/// has `AcState::On` but `hdr_active = false` and `headroom_mstops = 0` —
+/// WCG-only displays must NEVER trigger gain-map HDR boosting or scRGB
+/// white-level scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct HdrDisplayCap {
+    /// True ONLY when the monitor is actively in HDR mode (not SDR, not WCG-only).
+    pub(crate) hdr_active: bool,
+    /// Available HDR headroom in milli-stops (`round(log2(peak / sdr_white) * 1000)`),
+    /// 0 when SDR, WCG-only, unknown/invalid white level, or `peak <= sdr_white`.
+    pub(crate) headroom_mstops: u16,
+    /// Exact OS SDR white level in milli-multiples of 80 nits
+    /// (`DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel`: 1000 = 80 nit = 1.0×,
+    /// 2750 = 220 nit = 2.75×); 0 when absent, invalid, or non-HDR.
+    pub(crate) sdr_white_mscale: u16,
+    /// OS SDR reference white in integer nits (display/diagnostic); 0 = unknown/invalid.
+    pub(crate) sdr_white_nits: u16,
+    /// Display peak luminance in integer nits (DXGI `MaxLuminance`); 0 = unknown.
+    pub(crate) peak_nits: u16,
+}
+
+impl HdrDisplayCap {
+    /// Valid OS SDR white-level multiplier in milli-units of 80 nits
+    /// (`1000..=20_000`) whenever Windows HDR mode is active (`hdr_active == true`),
+    /// EVEN when `headroom_mstops == 0` (e.g. a dimmed laptop HDR panel whose
+    /// `MaxLuminance <= SDRWhiteLevel`, or a non-gain-map Display P3 photo on
+    /// an HDR desktop). Under Windows HDR active mode, DWM ALWAYS interprets
+    /// FP16 scRGB `1.0` as 80 nits, so every `AcScRgb` arm (`ScRgbDirect`,
+    /// `P3ToScRgb`, and `AcScRgb` blank clear) must scale SDR white by this
+    /// factor to match OS SDR content. Returns `0` on SDR, WCG-only ACM-SDR
+    /// (`activeColorMode != 2`), or invalid white levels.
+    pub(crate) fn hdr_white_mscale(self) -> u16 {
+        if self.hdr_active
+            && (MIN_VALID_SDR_WHITE_MSCALE..=MAX_VALID_SDR_WHITE_MSCALE)
+                .contains(&self.sdr_white_mscale)
+        {
+            self.sdr_white_mscale
+        } else {
+            0
+        }
+    }
+
+    /// Valid HDR white-level multiplier for gain-map HDR presentation
+    /// (`DisplayArm::ScRgbDirect`): requires HDR active, valid SDR white
+    /// level, AND positive HDR headroom (`headroom_mstops > 0`). Returns `0`
+    /// whenever HDR is inactive, white level is invalid, or headroom is zero.
+    pub(crate) fn effective_white_mscale(self) -> u16 {
+        if self.headroom_mstops > 0 {
+            self.hdr_white_mscale()
+        } else {
+            0
+        }
+    }
+
+    /// Available HDR headroom in stops (`log2(peak / sdr_white)`), 0.0
+    /// whenever HDR is inactive, SDR white is invalid, or peak <= sdr_white.
+    pub(crate) fn headroom_stops(self) -> f64 {
+        if self.effective_white_mscale() >= MIN_VALID_SDR_WHITE_MSCALE {
+            f64::from(self.headroom_mstops) / 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Linear scRGB SDR reference white scale (`sdr_white_nits / 80.0`)
+    /// required by Windows DWM on an `R16G16B16A16_FLOAT` scRGB swapchain
+    /// in HDR mode (`1.0` = 80 nit in scRGB, so 220 nit SDR white requires
+    /// writing `2.75`). Returns `1.0` when HDR is inactive or invalid.
+    pub(crate) fn sdr_white_scale(self) -> f32 {
+        let mscale = self.effective_white_mscale();
+        if mscale >= MIN_VALID_SDR_WHITE_MSCALE {
+            f32::from(mscale) / 1000.0
+        } else {
+            1.0
+        }
+    }
+}
+
 /// What one judge call settled: the table's query value plus the raw
 /// material the wiring consumes — the profile path (the D2D effect's
 /// `CreateColorContextFromFilename` input) and bytes (the output
@@ -116,6 +218,9 @@ pub(crate) struct DisplayQueryOutcome {
     /// its ac answer even when the profile chain below it breaks (the
     /// ac read keys on the monitor, not on the profile getter).
     pub ac: AcState,
+    /// HDR mode + SDR reference white + peak headroom of the window's
+    /// monitor (distinguishing active HDR from WCG-only ACM and SDR).
+    pub hdr: HdrDisplayCap,
 }
 
 impl Default for DisplayQueryOutcome {
@@ -129,6 +234,7 @@ impl Default for DisplayQueryOutcome {
             bytes: None,
             name: None,
             ac: AcState::Unknown,
+            hdr: HdrDisplayCap::default(),
         }
     }
 }
@@ -153,38 +259,32 @@ struct PathInfo {
     source_name: Option<String>,
 }
 
-/// The judge entry point, called once per output-decision point (stack
-/// creation and every rebuild) on the UI thread. Failures degrade to
-/// `Unknown` — the table's never-on-a-guess row — never to a guess.
-/// The prefix this walks (paths → device → path choice) is the shared
-/// `chosen_path` helper, also walked by the freshness probe — see the
-/// LOCKSTEP CONTRACT note there before changing either side.
-pub(crate) fn query(view: HWND) -> DisplayQueryOutcome {
+/// Full display judge including HDR capability / headroom (fed the live
+/// `IDXGIOutput6::GetDesc1()` facts from `GpuStack` when available).
+/// Called once per output-decision point (stack creation and every rebuild)
+/// on the UI thread. Failures degrade to `Unknown` — never to a guess.
+pub(crate) fn query_with_dxgi(view: HWND, dxgi: Option<DxgiHdrOutput>) -> DisplayQueryOutcome {
     let Some(path) = chosen_path(view) else {
-        return unknown(AcState::Unknown);
+        return unknown(AcState::Unknown, HdrDisplayCap::default());
     };
-    // #134: the ACM diagnostic rides the SAME resolved path (its TARGET
-    // side, the wingdi.h keying), so one query feeds decision, effect,
-    // and identity — and a profile-chain break below keeps the ac answer
-    // the monitor did give (the ac read keys on the monitor, not the
-    // profile getter).
-    let ac = advanced_color_state(path.adapter_luid, path.target_id);
+    let (ac, type9_flags) = advanced_color_state_raw(path.adapter_luid, path.target_id);
+    let type15_mode = advanced_color_active_mode(path.adapter_luid, path.target_id);
+    let sdr_white_raw = sdr_white_level_raw(path.adapter_luid, path.target_id);
+    let hdr = compute_hdr_cap(type9_flags, type15_mode, sdr_white_raw, dxgi);
     let Some(getter) = display_default_getter() else {
-        return unknown(ac);
+        return unknown(ac, hdr);
     };
     let Some(name) = call_display_default(getter, path.adapter_luid, path.source_id) else {
-        return unknown(ac);
+        return unknown(ac, hdr);
     };
     if name.is_empty() {
-        // A successful answer with no name: the OS owns the display
-        // transform (auto color management) — riviv's sRGB output is
-        // already correct, the segment must not stack on top.
         return DisplayQueryOutcome {
             query: DisplayProfileQuery::NoProfile,
             path: None,
             bytes: None,
             name: Some(String::new()),
             ac,
+            hdr,
         };
     }
     let full = resolve_profile_path(&name);
@@ -192,20 +292,11 @@ pub(crate) fn query(view: HWND) -> DisplayQueryOutcome {
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(e) => {
-            // The read is RETRYABLE (Codex P2, PR #133): a switch window can
-            // hold the file locked exactly when the freshness timer's first
-            // tick lands, and caching the name against a failed read would
-            // pin Unknown forever (same name compares stable forever after).
-            // Answering name=None makes the next tick's Some(name) a change
-            // again — the full query retries every 2s while unreadable,
-            // each attempt just one registry read plus one failed file read
-            // (the heavy equivalence probe never runs on this path), and
-            // the retry loop self-heals the moment the file opens.
             eprintln!(
                 "riviv: display profile {}: unreadable ({e}) — display judge falls to unknown (will retry)",
                 full.display()
             );
-            return unknown(ac);
+            return unknown(ac, hdr);
         }
     };
     let shown = full
@@ -219,6 +310,7 @@ pub(crate) fn query(view: HWND) -> DisplayQueryOutcome {
             bytes: Some(bytes),
             name: Some(name),
             ac,
+            hdr,
         },
         Some(EquivalenceProbe::Different(_)) => DisplayQueryOutcome {
             query: DisplayProfileQuery::Profile(DisplayProfileSpace::Custom),
@@ -226,76 +318,61 @@ pub(crate) fn query(view: HWND) -> DisplayQueryOutcome {
             bytes: Some(bytes),
             name: Some(name),
             ac,
+            hdr,
         },
-        // The equivalence ladder failed on a profile the OS handed us:
-        // not classifiable is not transformable — Unknown, never a guess.
-        None => unclassifiable(name, ac),
+        None => unclassifiable(name, ac, hdr),
     }
 }
 
-fn unknown(ac: AcState) -> DisplayQueryOutcome {
+fn unknown(ac: AcState, hdr: HdrDisplayCap) -> DisplayQueryOutcome {
     DisplayQueryOutcome {
         query: DisplayProfileQuery::Unknown,
         path: None,
         bytes: None,
         name: None,
         ac,
+        hdr,
     }
 }
 
-/// The judge's answer with the getter's raw name attached but the
-/// DOWNSTREAM CLASSIFICATION refused (the equivalence ladder rejected
-/// the profile — a verdict, stable by machine): the query is Unknown,
-/// while the freshness key stays the raw name so the hot-reload compare
-/// sees a STABLE key instead of looping the full query. The other
-/// name-carrying failure — an unreadable FILE — deliberately does NOT
-/// come here: it answers `unknown(ac)` (name=None) because a read is
-/// retryable (Codex P2, PR #133); a classification refusal is not.
-fn unclassifiable(name: String, ac: AcState) -> DisplayQueryOutcome {
+fn unclassifiable(name: String, ac: AcState, hdr: HdrDisplayCap) -> DisplayQueryOutcome {
     DisplayQueryOutcome {
         query: DisplayProfileQuery::Unknown,
         path: None,
         bytes: None,
         name: Some(name),
         ac,
+        hdr,
     }
 }
 
-/// The freshness gate's two inputs off ONE ladder walk (#132's name,
-/// #134's ac): the getter's raw answer (`None` = the chain broke at or
-/// before the getter, the Unknown-from-failure shape) and the ACM
-/// diagnostic (`Unknown` = the path ladder or the type 9 read failed).
-/// Both come from the same path resolution so one tick can never
-/// straddle a topology change between its two answers.
+/// The freshness gate's inputs off ONE ladder walk (#132's name,
+/// #134's ac, plus HDR capability / SDR white / headroom).
 #[derive(Debug)]
 pub(crate) struct FreshnessInputs {
     pub(crate) name: Option<String>,
     pub(crate) ac: AcState,
+    pub(crate) hdr: HdrDisplayCap,
 }
 
-/// The freshness probe's cheap half (#132, widened by #134): re-ask ONLY
-/// the getter's raw name AND the type 9 ACM bit for the window's monitor
-/// — no bytes read, no equivalence probe (the full query's heavy tail is
-/// reserved for an actual change). Breaks anywhere in the chain answer
-/// the same Unknown-from-failure shapes `query` produces, so a broken
-/// chain compares stable against a broken establishment (the ac half:
-/// two `Unknown`s, like two `None`s, are stable).
-///
-/// LOCKSTEP CONTRACT (pre-review P3, now per its own "factor the shared
-/// prefix" branch): this and `query` walk ONE shared prefix —
-/// `chosen_path` — so their idea of "the window's monitor" cannot drift
-/// apart; do not re-inline the ladder in either walker.
-pub(crate) fn current_freshness_inputs(view: HWND) -> FreshnessInputs {
+pub(crate) fn current_freshness_inputs_with_dxgi(
+    view: HWND,
+    dxgi: Option<DxgiHdrOutput>,
+) -> FreshnessInputs {
     let Some(path) = chosen_path(view) else {
         return FreshnessInputs {
             name: None,
             ac: AcState::Unknown,
+            hdr: HdrDisplayCap::default(),
         };
     };
-    let ac = advanced_color_state(path.adapter_luid, path.target_id);
+    let (ac, type9_flags) = advanced_color_state_raw(path.adapter_luid, path.target_id);
+    let type15_mode = advanced_color_active_mode(path.adapter_luid, path.target_id);
+    let sdr_white_raw = sdr_white_level_raw(path.adapter_luid, path.target_id);
+    let hdr = compute_hdr_cap(type9_flags, type15_mode, sdr_white_raw, dxgi);
     let name = display_default_getter()
         .and_then(|getter| call_display_default(getter, path.adapter_luid, path.source_id));
-    FreshnessInputs { name, ac }
+    FreshnessInputs { name, ac, hdr }
 }
 
 /// The freshness predicate's NAME half (#132, pure): has the judge's raw
@@ -314,6 +391,17 @@ pub(crate) fn profile_name_changed(old: Option<&str>, fresh: Option<&str>) -> bo
 /// bit-depth class — without touching the profile name); two equal
 /// (name, ac) pairs are stable, including two broken chains and two
 /// stable `Unknown`s.
+pub(crate) fn freshness_changed_with_hdr(
+    old_name: Option<&str>,
+    fresh_name: Option<&str>,
+    old_ac: AcState,
+    fresh_ac: AcState,
+    old_hdr: HdrDisplayCap,
+    fresh_hdr: HdrDisplayCap,
+) -> bool {
+    freshness_changed(old_name, fresh_name, old_ac, fresh_ac) || old_hdr != fresh_hdr
+}
+
 pub(crate) fn freshness_changed(
     old_name: Option<&str>,
     fresh_name: Option<&str>,
@@ -470,7 +558,7 @@ fn source_name(adapter: LUID, source: u32) -> Option<String> {
 /// #127 P1 "whole family ERROR_GEN_FAILURE" verdict is hereby corrected
 /// to a PS-context/marshaling artifact, not an API absence (the type 1
 /// GET_SOURCE_NAME control answered `\\.\DISPLAY1` the same run).
-fn advanced_color_state(target_adapter: LUID, target_id: u32) -> AcState {
+fn advanced_color_state_raw(target_adapter: LUID, target_id: u32) -> (AcState, Option<u32>) {
     let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
     info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
     info.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
@@ -486,7 +574,121 @@ fn advanced_color_state(target_adapter: LUID, target_id: u32) -> AcState {
     // (both arms are the same 4 bytes — no provenance question, and
     // nothing else touches `info` afterwards).
     let flags = unsafe { info.Anonymous.value };
-    advanced_color_state_from_call(rc, flags)
+    (
+        advanced_color_state_from_call(rc, flags),
+        if rc == 0 { Some(flags) } else { None },
+    )
+}
+
+/// wingdi.h 26100 `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` (type 15,
+/// 36 bytes): distinguishes `activeColorMode` 0=SDR, 1=WCG (ACM-SDR),
+/// 2=HDR. Returns `None` on pre-24H2 Windows where type 15 is
+/// unrecognized (graceful fallback to DXGI / type 9).
+#[repr(C)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+
+fn advanced_color_active_mode(target_adapter: LUID, target_id: u32) -> Option<u32> {
+    let mut info = DisplayConfigGetAdvancedColorInfo2 {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+            size: std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32,
+            adapterId: target_adapter,
+            id: target_id,
+        },
+        flags: 0,
+        active_color_mode: 0,
+        color_encoding: 0,
+        bits_per_color_channel: 0,
+    };
+    // SAFETY: `info` is a `#[repr(C)]` packet matching wingdi.h 26100's
+    // 36-byte `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` layout; the API
+    // writes back into the same buffer only, and returns an error code on
+    // older Windows versions that do not recognize type 15.
+    let rc = unsafe {
+        DisplayConfigGetDeviceInfo(&mut info.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    };
+    if rc == 0 {
+        Some(info.active_color_mode)
+    } else {
+        None
+    }
+}
+
+/// Type 11 `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` (Win10 1709+):
+/// returns raw `SDRWhiteLevel` where `nits = raw * 80.0 / 1000.0`.
+fn sdr_white_level_raw(target_adapter: LUID, target_id: u32) -> Option<u32> {
+    let mut info = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    info.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+    info.header.adapterId = target_adapter;
+    info.header.id = target_id;
+    // SAFETY: `info` is a valid request packet of the exact type/size its
+    // header declares; the API writes back into the same buffer only.
+    let rc = unsafe {
+        DisplayConfigGetDeviceInfo(&mut info.header as *mut DISPLAYCONFIG_DEVICE_INFO_HEADER)
+    };
+    if rc == 0 && info.SDRWhiteLevel > 0 {
+        Some(info.SDRWhiteLevel)
+    } else {
+        None
+    }
+}
+
+/// Pure HDR capability and headroom decision:
+/// - `active_color_mode == 2` (type 15) is authoritative when supported:
+///   mode 0 (SDR) and mode 1 (WCG-only / ACM-SDR) ALWAYS yield `hdr_active = false`.
+/// - When type 15 is absent (older Windows), falls back to DXGI `G2084_P2020`
+///   or type 9 (`advancedColorEnabled && !wideColorEnforced`).
+/// - Headroom in stops is `log2(peak_nits / sdr_white_nits)` whenever HDR is
+///   active and `peak_nits > sdr_white_nits > 0`; otherwise `0` (safe SDR fallback).
+pub(crate) fn compute_hdr_cap(
+    type9_flags: Option<u32>,
+    type15_mode: Option<u32>,
+    sdr_white_raw: Option<u32>,
+    dxgi: Option<DxgiHdrOutput>,
+) -> HdrDisplayCap {
+    let hdr_active = match type15_mode {
+        Some(2) => true,
+        Some(_) => false,
+        None => match dxgi {
+            Some(d) => d.is_hdr_colorspace,
+            None => type9_flags.is_some_and(|f| (f & 0b10) != 0 && (f & 0b100) == 0),
+        },
+    };
+    let valid_white_raw = sdr_white_raw.filter(|&raw| {
+        raw >= u32::from(MIN_VALID_SDR_WHITE_MSCALE) && raw <= u32::from(MAX_VALID_SDR_WHITE_MSCALE)
+    });
+    let sdr_white_f = valid_white_raw
+        .map(|raw| f64::from(raw) * 80.0 / 1000.0)
+        .unwrap_or(0.0);
+    let peak_f = dxgi.map(|d| f64::from(d.max_luminance_nits)).unwrap_or(0.0);
+    let headroom_mstops = if hdr_active && sdr_white_f > 0.0 && peak_f > sdr_white_f {
+        let stops = (peak_f / sdr_white_f).log2().max(0.0);
+        (stops * 1000.0).round().clamp(0.0, 16_000.0) as u16
+    } else {
+        0
+    };
+    let sdr_white_mscale = if hdr_active {
+        valid_white_raw.map_or(0, |raw| raw as u16)
+    } else {
+        0
+    };
+    HdrDisplayCap {
+        hdr_active,
+        headroom_mstops,
+        sdr_white_mscale,
+        sdr_white_nits: sdr_white_f.round().clamp(0.0, f64::from(u16::MAX)) as u16,
+        peak_nits: peak_f.round().clamp(0.0, f64::from(u16::MAX)) as u16,
+    }
 }
 
 /// The ACM read's pure half (#134): a successful type 9 answer maps bit
@@ -791,8 +993,15 @@ mod tests {
             AcState::Unknown,
             "the pre-establishment posture has no ACM answer either"
         );
-        assert_eq!(unknown(AcState::Unknown).name, None);
-        let unclassified = unclassifiable("panel.icm".to_string(), AcState::On);
+        assert_eq!(
+            unknown(AcState::Unknown, HdrDisplayCap::default()).name,
+            None
+        );
+        let unclassified = unclassifiable(
+            "panel.icm".to_string(),
+            AcState::On,
+            HdrDisplayCap::default(),
+        );
         assert_eq!(unclassified.query, DisplayProfileQuery::Unknown);
         assert_eq!(unclassified.name, Some("panel.icm".to_string()));
         assert_eq!(
@@ -842,5 +1051,172 @@ mod tests {
             resolve_profile_path(r"C:\Custom\Profiles\panel.icm"),
             Path::new(r"C:\Custom\Profiles\panel.icm")
         );
+    }
+
+    #[test]
+    fn compute_hdr_cap_separates_sdr_wcg_only_and_real_hdr() {
+        assert_eq!(
+            std::mem::size_of::<DisplayConfigGetAdvancedColorInfo2>(),
+            36,
+            "wingdi.h 26100 DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 is 36 bytes"
+        );
+        assert_eq!(
+            std::mem::offset_of!(DisplayConfigGetAdvancedColorInfo2, active_color_mode),
+            32,
+            "activeColorMode sits after colorEncoding and bitsPerColorChannel at byte 32"
+        );
+        let hdr_dxgi = Some(DxgiHdrOutput {
+            is_hdr_colorspace: true,
+            max_luminance_nits: 1000,
+        });
+        // 1. Plain SDR (`activeColorMode=0`, type9=0): never HDR, white scale stays 1.0.
+        let sdr = compute_hdr_cap(Some(0x0), Some(0), Some(1000), hdr_dxgi);
+        assert!(!sdr.hdr_active);
+        assert_eq!(sdr.headroom_stops(), 0.0);
+        assert_eq!(sdr.effective_white_mscale(), 0);
+        assert_eq!(sdr.sdr_white_scale(), 1.0);
+
+        // 2. WCG-only ACM (`activeColorMode=1`, type9=0x3): AcState is On,
+        //    but HDR is FALSE, headroom MUST stay 0.0, and white scale MUST stay 1.0.
+        let wcg = compute_hdr_cap(Some(0x3), Some(1), Some(2750), hdr_dxgi);
+        assert!(!wcg.hdr_active);
+        assert_eq!(wcg.headroom_stops(), 0.0);
+        assert_eq!(wcg.effective_white_mscale(), 0);
+        assert_eq!(wcg.sdr_white_scale(), 1.0);
+
+        // 3. Real HDR across multiple OS SDR white levels (80, 124, 220, 300 nit):
+        //    80 nit (raw 1000) -> 1.000x; 124 nit (raw 1550) -> 1.550x;
+        //    220 nit (raw 2750) -> 2.750x; 300 nit (raw 3750) -> 3.750x.
+        for &(raw, exp_nits, exp_scale, peak) in &[
+            (1000u32, 80u16, 1.000f32, 640u16),
+            (1550u32, 124u16, 1.550f32, 620u16),
+            (2750u32, 220u16, 2.750f32, 943u16),
+            (3750u32, 300u16, 3.750f32, 1200u16),
+        ] {
+            let hdr = compute_hdr_cap(
+                Some(0x3),
+                Some(2),
+                Some(raw),
+                Some(DxgiHdrOutput {
+                    is_hdr_colorspace: true,
+                    max_luminance_nits: peak,
+                }),
+            );
+            assert!(hdr.hdr_active);
+            assert_eq!(hdr.sdr_white_nits, exp_nits);
+            assert_eq!(hdr.peak_nits, peak);
+            assert_eq!(hdr.effective_white_mscale(), raw as u16);
+            assert!((hdr.sdr_white_scale() - exp_scale).abs() < 1e-6);
+            let exp_stops = (f64::from(peak) / (f64::from(raw) * 80.0 / 1000.0)).log2();
+            assert!((hdr.headroom_stops() - exp_stops).abs() < 0.002);
+        }
+
+        // 4. HDR active but peak <= sdr_white (e.g. SDR slider maxed out): 0 stops,
+        //    effective_white_mscale drops to 0 so HDR path is not entered.
+        let no_headroom = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(3000), // 240 nit
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 240,
+            }),
+        );
+        assert!(no_headroom.hdr_active);
+        assert_eq!(no_headroom.headroom_stops(), 0.0);
+        assert_eq!(no_headroom.effective_white_mscale(), 0);
+        assert_eq!(no_headroom.sdr_white_scale(), 1.0);
+        // Crucial for P3ToScRgb on dimmed laptop HDR panels (peak <= sdr_white):
+        // HDR is still active so DWM still reads scRGB 1.0 = 80 nit; `hdr_white_mscale`
+        // MUST keep reporting the valid OS SDR white level even with 0 headroom,
+        // while `effective_white_mscale` / `headroom_stops` stay 0 so gain-map
+        // HDR boost stays disabled.
+        assert_eq!(no_headroom.hdr_white_mscale(), 3000);
+
+        // 5. Invalid / missing SDR white level (None, 0, <80 nit, >1600 nit) or
+        //    missing peak luminance MUST never enter HDR or produce bogus scale.
+        for bad_raw in [None, Some(0), Some(500), Some(999), Some(20_001)] {
+            let bad = compute_hdr_cap(Some(0x3), Some(2), bad_raw, hdr_dxgi);
+            assert_eq!(bad.headroom_stops(), 0.0, "bad_raw={bad_raw:?}");
+            assert_eq!(bad.effective_white_mscale(), 0, "bad_raw={bad_raw:?}");
+            assert_eq!(bad.hdr_white_mscale(), 0, "bad_raw={bad_raw:?}");
+            assert_eq!(bad.sdr_white_scale(), 1.0, "bad_raw={bad_raw:?}");
+        }
+        let zero_peak = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 0,
+            }),
+        );
+        assert_eq!(zero_peak.headroom_stops(), 0.0);
+        assert_eq!(zero_peak.effective_white_mscale(), 0);
+        assert_eq!(zero_peak.hdr_white_mscale(), 2750);
+
+        // 6. Win10 fallback (type 15 unavailable -> None): uses type9 bit 1 + DXGI G2084.
+        let win10_hdr = compute_hdr_cap(Some(0x3), None, Some(1000), hdr_dxgi);
+        assert!(win10_hdr.hdr_active);
+        assert!(win10_hdr.headroom_stops() > 3.0);
+        assert_eq!(win10_hdr.effective_white_mscale(), 1000);
+        assert_eq!(win10_hdr.hdr_white_mscale(), 1000);
+
+        let win10_sdr_ac = compute_hdr_cap(
+            Some(0x3),
+            None,
+            Some(1000),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: false,
+                max_luminance_nits: 1000,
+            }),
+        );
+        assert!(!win10_sdr_ac.hdr_active);
+        assert_eq!(win10_sdr_ac.headroom_stops(), 0.0);
+        assert_eq!(win10_sdr_ac.effective_white_mscale(), 0);
+        assert_eq!(win10_sdr_ac.hdr_white_mscale(), 0);
+    }
+
+    #[test]
+    fn freshness_changed_with_hdr_catches_hdr_toggle_and_white_level_change() {
+        let sdr = HdrDisplayCap::default();
+        let hdr_220 = HdrDisplayCap {
+            hdr_active: true,
+            headroom_mstops: 2100,
+            sdr_white_mscale: 2750,
+            sdr_white_nits: 220,
+            peak_nits: 943,
+        };
+        let hdr_300 = HdrDisplayCap {
+            hdr_active: true,
+            headroom_mstops: 1652,
+            sdr_white_mscale: 3750,
+            sdr_white_nits: 300,
+            peak_nits: 943,
+        };
+        assert!(!freshness_changed_with_hdr(
+            Some(""),
+            Some(""),
+            AcState::On,
+            AcState::On,
+            hdr_220,
+            hdr_220
+        ));
+        assert!(freshness_changed_with_hdr(
+            Some(""),
+            Some(""),
+            AcState::On,
+            AcState::On,
+            sdr,
+            hdr_220
+        ));
+        assert!(freshness_changed_with_hdr(
+            Some(""),
+            Some(""),
+            AcState::On,
+            AcState::On,
+            hdr_220,
+            hdr_300
+        ));
     }
 }

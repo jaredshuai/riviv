@@ -178,6 +178,11 @@ pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
         // Overflow rounds to infinity.
         return sign | 0x7c00;
     }
+    if unbiased < -25 {
+        // Strictly below half the smallest f16 subnormal (2^-25):
+        // round-to-nearest-even always lands on signed zero.
+        return sign;
+    }
     if unbiased >= -14 {
         let e = (unbiased + 15) as u32;
         let m = mant >> 13;
@@ -545,21 +550,30 @@ pub(crate) struct PixelFrame {
     /// dies with any pixel-domain edit (rotation rebuilds the frame
     /// without it — the rotated raster is no longer the Tree's face).
     pub(crate) svg: Option<std::sync::Arc<crate::svg::SvgSource>>,
+    /// True when the decoded source carries a valid ISO 21496-1 gain
+    /// map paired with the primary image (#241, ADR 0011) — recorded
+    /// even when currently displayed as SDR (e.g. SDR/WCG monitor or
+    /// WARP) so an OS HDR toggle or cross-monitor move onto an HDR
+    /// display knows to re-decode this image into `F16ScRgbHdr` without
+    /// touching ordinary SDR images.
+    pub(crate) has_gain_map: bool,
 }
 
 impl PixelFrame {
     /// Row stride in bytes — the space's own invariant (`width * 4` for
-    /// [`ContentSpace::Srgb`], `width * 8` for [`ContentSpace::F16Srgb`]
-    /// and [`ContentSpace::F16P3`] — the wide container shares the f16
-    /// halves layout, ADR 0004 D2), expressed as a method rather than a
-    /// stored field so it can never drift from `width`. Test-only: the
-    /// production seams branch on the content space, never on a stored
-    /// stride.
+    /// [`ContentSpace::Srgb`], `width * 8` for [`ContentSpace::F16Srgb`],
+    /// [`ContentSpace::F16P3`], and [`ContentSpace::F16ScRgbHdr`] — all
+    /// f16 masters share the 8 B/px halves layout), expressed as a
+    /// method rather than a stored field so it can never drift from
+    /// `width`. Test-only: the production seams branch on the content
+    /// space, never on a stored stride.
     #[cfg(test)]
     pub(crate) fn stride(&self) -> usize {
         match self.content_space {
             ContentSpace::Srgb => self.width as usize * 4,
-            ContentSpace::F16Srgb | ContentSpace::F16P3 => self.width as usize * 8,
+            ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => {
+                self.width as usize * 8
+            }
         }
     }
 
@@ -604,7 +618,18 @@ impl PixelFrame {
             height,
             content_space,
             svg: None,
+            has_gain_map: false,
         }
+    }
+
+    /// Record that this frame's source file carried an ISO 21496-1 gain
+    /// map (so a later HDR capability change knows to re-decode it).
+    pub(crate) fn mark_gain_map(&mut self) {
+        self.has_gain_map = true;
+    }
+
+    pub(crate) fn has_gain_map(&self) -> bool {
+        self.has_gain_map
     }
 
     /// The #163 vector-source accessors: the SVG decode arm attaches the
@@ -641,7 +666,19 @@ impl PixelFrame {
         Self::from_f16_halves_in_space(width, height, halves, ContentSpace::F16P3)
     }
 
-    /// The shared packing of both f16 entries — one copy of the
+    /// The f16 master's linear scRGB HDR entry (#241, ADR 0011) — the
+    /// ONLY production gate that mints an `F16ScRgbHdr` master: linear
+    /// BT.709/scRGB halves where 1.0 = SDR reference white, > 1.0 = HDR
+    /// highlights, < 0.0 = wide-gamut colors outside BT.709, alpha
+    /// `F16_OPAQUE`.
+    pub(crate) fn from_f16_halves_hdr(width: u32, height: u32, halves: Vec<u16>) -> Self {
+        let mut frame =
+            Self::from_f16_halves_in_space(width, height, halves, ContentSpace::F16ScRgbHdr);
+        frame.has_gain_map = true;
+        frame
+    }
+
+    /// The shared packing of all f16 entries — one copy of the
     /// little-endian half packing, the content space the only argument
     /// that differs.
     fn from_f16_halves_in_space(
@@ -670,6 +707,7 @@ impl PixelFrame {
             height,
             content_space,
             svg: None,
+            has_gain_map: false,
         }
     }
 
@@ -862,7 +900,7 @@ const P3READ_SRGB_BXY: [f64; 2] = [0.150, 0.060];
 /// is a per-pixel read, not a pipeline hot path). Row sums are 1.0 to
 /// f64 rounding, so the neutral axis passes through untouched — pinned
 /// over all 256 code values.
-fn p3_to_709_matrix() -> &'static [[f64; 3]; 3] {
+pub(crate) fn p3_to_709_matrix() -> &'static [[f64; 3]; 3] {
     static M: std::sync::OnceLock<[[f64; 3]; 3]> = std::sync::OnceLock::new();
     M.get_or_init(|| {
         let d65 = p3read_xy_to_xyz(0.3127, 0.3290);
@@ -940,6 +978,50 @@ pub(crate) fn p3_halves_to_bgra8_bulk(pixels: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// One `F16ScRgbHdr` master pixel (linear BT.709/scRGB, 1.0 = SDR
+/// white) as the 8-bit sRGB BGRA its direct-read seams (status-bar RGB
+/// readout and GDI clipboard copy) show: linear scRGB → clamp `[0, 1]`
+/// (SDR reference white ceiling for 8-bit consumers only; the GPU
+/// display path never calls this) → sRGB encode → round-half-up
+/// quantize.
+pub(crate) fn scrgb_halves_to_srgb8(px: [u16; 4]) -> [u8; 4] {
+    let r = f64::from(f16_bits_to_f32(px[0])).clamp(0.0, 1.0);
+    let g = f64::from(f16_bits_to_f32(px[1])).clamp(0.0, 1.0);
+    let b = f64::from(f16_bits_to_f32(px[2])).clamp(0.0, 1.0);
+    [
+        u8_code_round_half_up(255.0 * srgb_encode(b)),
+        u8_code_round_half_up(255.0 * srgb_encode(g)),
+        u8_code_round_half_up(255.0 * srgb_encode(r)),
+        255,
+    ]
+}
+
+/// Whole-frame bulk of [`scrgb_halves_to_srgb8`] for GDI clipboard copy.
+pub(crate) fn scrgb_halves_to_bgra8_bulk(pixels: &[u8], dst: &mut [u8]) {
+    let (src, src_tail) = pixels.as_chunks::<8>();
+    debug_assert!(
+        src_tail.is_empty(),
+        "the f16 master holds exactly 8 bytes per pixel"
+    );
+    let (out, dst_tail) = dst.as_chunks_mut::<4>();
+    debug_assert!(
+        dst_tail.is_empty(),
+        "dst must hold exactly 4 bytes per pixel"
+    );
+    debug_assert_eq!(src.len(), out.len(), "one half quadruple per BGRA quad");
+    let halves = |b: &[u8; 8]| {
+        [
+            u16::from_le_bytes([b[0], b[1]]),
+            u16::from_le_bytes([b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+        ]
+    };
+    for (d, s) in out.iter_mut().zip(src) {
+        *d = scrgb_halves_to_srgb8(halves(s));
+    }
+}
+
 /// One pixel of a top-down tightly-packed BGRA buffer as its raw
 /// [B, G, R, A] quadruple — the shared shape of [`sample_bgra`] and the
 /// Srgb arm of [`sample_master_rgb`]. `None` for any out-of-bounds
@@ -1005,6 +1087,9 @@ pub(crate) fn sample_master_rgb(frame: &PixelFrame, x: i32, y: i32) -> Option<(u
         ContentSpace::F16P3 => {
             p3_halves_to_srgb8(sample_f16_pixel(&frame.pixels, frame.width as i32, x, y)?)
         }
+        ContentSpace::F16ScRgbHdr => {
+            scrgb_halves_to_srgb8(sample_f16_pixel(&frame.pixels, frame.width as i32, x, y)?)
+        }
     };
     Some((r, g, b))
 }
@@ -1031,6 +1116,11 @@ pub(crate) fn master_gdi_bgra(frame: &PixelFrame) -> Vec<u8> {
         ContentSpace::F16P3 => {
             let mut out = vec![0u8; frame.pixels.len() / 2];
             p3_halves_to_bgra8_bulk(&frame.pixels, &mut out);
+            out
+        }
+        ContentSpace::F16ScRgbHdr => {
+            let mut out = vec![0u8; frame.pixels.len() / 2];
+            scrgb_halves_to_bgra8_bulk(&frame.pixels, &mut out);
             out
         }
     }
@@ -2182,5 +2272,62 @@ mod tests {
             banded_excess,
             w_us * h as usize * 3
         );
+    }
+
+    #[test]
+    fn f16_scrgb_hdr_preserves_highlights_and_wide_gamut_while_direct_reads_encode_sdr() {
+        // Two linear scRGB pixels:
+        // (0,0): HDR highlight (3.5, 1.0, 0.21404) — R > 1.0 preserved unclipped.
+        // (1,0): wide-gamut negative green (1.2, -0.15, 0.0) — negative channel preserved.
+        let halves = vec![
+            f32_to_f16_bits(3.5),
+            f32_to_f16_bits(1.0),
+            f32_to_f16_bits(srgb_decode(128.0 / 255.0)),
+            F16_OPAQUE,
+            f32_to_f16_bits(1.2),
+            f32_to_f16_bits(-0.15),
+            f32_to_f16_bits(0.0),
+            F16_OPAQUE,
+        ];
+        let frame = PixelFrame::from_f16_halves_hdr(2, 1, halves);
+        assert_eq!(frame.content_space, ContentSpace::F16ScRgbHdr);
+        assert!(frame.has_gain_map());
+        assert_eq!(frame.stride(), 16);
+
+        // Stored master halves retain >1.0 and <0.0 verbatim (no pipeline clamp).
+        let r0 = f16_bits_to_f32(u16::from_le_bytes([frame.pixels[0], frame.pixels[1]]));
+        let g1 = f16_bits_to_f32(u16::from_le_bytes([frame.pixels[10], frame.pixels[11]]));
+        assert!((r0 - 3.5).abs() < 1e-2, "r0={r0}");
+        assert!((g1 - (-0.15)).abs() < 1e-3, "g1={g1}");
+
+        // Direct-read seams (status bar & clipboard) clamp ONLY their 8-bit SDR reading
+        // and apply sRGB encode (linear 0.214041 -> ~128).
+        assert_eq!(sample_master_rgb(&frame, 0, 0), Some((255, 255, 128)));
+        assert_eq!(sample_master_rgb(&frame, 1, 0), Some((255, 0, 0)));
+        let bgra = master_gdi_bgra(&frame);
+        assert_eq!(bgra, vec![128, 255, 255, 255, 0, 0, 255, 255]);
+
+        // Mip box downscale averages linear >1.0 values without clamping at 1.0.
+        let mip1 = crate::mip::downscale_box_f16(&frame.pixels, 2, 1, 1);
+        let avg_r = f16_bits_to_f32(u16::from_le_bytes([mip1[0], mip1[1]]));
+        assert!(
+            (avg_r - 2.35).abs() < 0.02,
+            "mip average of 3.5 and 1.2 must stay >1.0 (got {avg_r})"
+        );
+    }
+
+    #[test]
+    fn f32_to_f16_bits_flushes_sub_half_subnormal_values_to_signed_zero() {
+        // Regression test: tiny linear scRGB residuals (< 2^-25, e.g. from
+        // 3x3 matrix cancellation) must flush cleanly to +/-0.0 instead of
+        // shifting by >= 25 (which wrapped in release mode into huge garbage f16s).
+        for &tiny in &[1e-8f32, 1e-10, 1e-20, 1e-37, f32::MIN_POSITIVE] {
+            assert_eq!(f32_to_f16_bits(tiny), 0x0000, "tiny={tiny:e}");
+            assert_eq!(f32_to_f16_bits(-tiny), 0x8000, "tiny=-{tiny:e}");
+        }
+        // Exact tie at 2^-25 rounds to even (0x0000); strictly above rounds to 0x0001.
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-25) * 1.0001), 0x0001);
+        assert_eq!(f32_to_f16_bits(-2.0f32.powi(-25) * 1.0001), 0x8001);
     }
 }

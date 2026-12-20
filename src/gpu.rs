@@ -26,6 +26,70 @@
 //! session to fall back to anymore.
 
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
+
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::{HRESULT, s, w};
+
+/// Opt-in runtime HDR/presentation diagnostic verbosity (`RIVIV_HDR_DIAG`):
+/// - `0` (default, unset): completely silent, zero extra work.
+/// - `1`: concise anonymized stage/swapchain/Present trace on stderr (no file
+///   paths, pixel contents, or user metadata).
+/// - `2`: also performs a read-only backbuffer luminance quantile summary right
+///   before real `Present(0,0)` on initial/changed frames (no extra redraw).
+pub(crate) fn hdr_diag_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("RIVIV_HDR_DIAG").ok().as_deref() {
+        Some("2") => 2,
+        Some("1") => 1,
+        _ => 0,
+    })
+}
+
+/// Opt-in read-only SDR comparison override (`RIVIV_HDR_DISABLE=1`):
+/// when set, forces gain-map HDR headroom to `0.0` so a user or QA run can
+/// compare the exact same gain-map HEIC in SDR base mode vs HDR mode in
+/// normal windows without touching config, UI, or dependencies. Unset by
+/// default (zero overhead).
+pub(crate) fn hdr_disable_override() -> bool {
+    static DISABLE: OnceLock<bool> = OnceLock::new();
+    *DISABLE.get_or_init(|| std::env::var("RIVIV_HDR_DISABLE").ok().as_deref() == Some("1"))
+}
+
+/// Dynamically resolve `CreateDXGIFactory1` from `dxgi.dll` without adding a
+/// static `dxgi.dll` import (S1 floor / zero-new-DLL discipline). Called only
+/// when the D3D11 device's parent `IDXGIFactory1::IsCurrent()` turns `FALSE`
+/// (e.g. after laptop brightness / power / HDR toggle changes) so
+/// `IDXGIOutput6::GetDesc1()` never returns stale `MaxLuminance`.
+fn create_fresh_dxgi_factory1() -> Option<IDXGIFactory1> {
+    type CreateFactoryFn =
+        unsafe extern "system" fn(*const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+    static FN: OnceLock<Option<CreateFactoryFn>> = OnceLock::new();
+    let create_fn = (*FN.get_or_init(|| {
+        // SAFETY: load-only call with a static system DLL name; handle is
+        // intentionally leaked for the process lifetime so the resolved
+        // function pointer remains valid (same pattern as display_profile.rs).
+        let Ok(dxgi) = (unsafe { LoadLibraryW(w!("dxgi.dll")) }) else {
+            return None;
+        };
+        // SAFETY: `dxgi` is live for the process lifetime; static ASCII symbol.
+        let addr = unsafe { GetProcAddress(dxgi, s!("CreateDXGIFactory1")) }?;
+        // SAFETY: matches the documented Win32 `CreateDXGIFactory1` ABI.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFactoryFn>(addr)
+        })
+    }))?;
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `IDXGIFactory1::IID` and `raw` are valid pointers; on S_OK
+    // DXGI hands us one owned COM reference to an `IDXGIFactory1`.
+    let hr = unsafe { create_fn(&IDXGIFactory1::IID, &mut raw) };
+    if hr.is_ok() && !raw.is_null() {
+        // SAFETY: `raw` is a fresh owned `IDXGIFactory1` COM pointer from `CreateDXGIFactory1`.
+        Some(unsafe { IDXGIFactory1::from_raw(raw) })
+    } else {
+        None
+    }
+}
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, GetLastError, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER;
@@ -33,15 +97,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1ColorManagement, CLSID_D2D1Contrast, CLSID_D2D1Sharpen, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_COLOR_SPACE_CUSTOM, D2D1_COLOR_SPACE_SCRGB, D2D1_COLOR_SPACE_SRGB,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_MAP_OPTIONS_READ, D2D1_PRIMITIVE_BLEND_COPY,
-    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, D2D1_PROPERTY_TYPE_ENUM,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_UNIT_MODE_PIXELS, D2D1CreateFactory, ID2D1Bitmap,
+    CLSID_D2D1ColorManagement, CLSID_D2D1ColorMatrix, CLSID_D2D1Contrast, CLSID_D2D1Sharpen,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_COLOR_SPACE_CUSTOM, D2D1_COLOR_SPACE_SCRGB,
+    D2D1_COLOR_SPACE_SRGB, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_MAP_OPTIONS_READ, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PROPERTY_TYPE_BOOL,
+    D2D1_PROPERTY_TYPE_COLOR_CONTEXT, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_UNIT_MODE_PIXELS, D2D1CreateFactory, ID2D1Bitmap,
     ID2D1ColorContext, ID2D1Device, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Image,
     ID2D1RenderTarget,
 };
@@ -50,19 +115,18 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
-    DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter3, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain3,
+    IDXGIFactory1, IDXGIFactory2, IDXGIOutput6, IDXGISurface, IDXGISwapChain1, IDXGISwapChain3,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HMONITOR, PAINTSTRUCT, ValidateRect};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetParent, IsIconic};
 use windows::core::{GUID, Interface};
 
@@ -273,6 +337,69 @@ pub(crate) fn bg_color_f_for_face(bg: [u8; 3], face: OutputSurface) -> D2D1_COLO
             a: 1.0,
         },
     }
+}
+
+/// Face-corrected direct Clear color scaled by the OS SDR white level when
+/// presenting on an HDR-active `AcScRgb` surface (`hdr_white_mscale` in
+/// `1000..=20_000`). On `Legacy`, ACM-SDR (`hdr_white_mscale == 0`), or 80-nit
+/// HDR (`1000`), matches [`bg_color_f_for_face`] verbatim; alpha stays `1.0`.
+pub(crate) fn bg_color_f_for_face_scaled(
+    bg: [u8; 3],
+    face: OutputSurface,
+    hdr_white_mscale: u16,
+) -> D2D1_COLOR_F {
+    let mut c = bg_color_f_for_face(bg, face);
+    if face == OutputSurface::AcScRgb
+        && let Some(scale) = hdr_sdr_white_scale_from_mscale(hdr_white_mscale)
+    {
+        c.r *= scale;
+        c.g *= scale;
+        c.b *= scale;
+    }
+    c
+}
+
+/// Phase-1 intermediate Clear color for two-stage passes:
+/// - `DisplayArm::ScRgbDirect` composites in LINEAR light relative to user
+///   SDR white (Phase 2 is a pure linear `CLSID_D2D1ColorMatrix` scale by
+///   `sdr_white_nits / 80.0`, no `ColorManagement`), so the background must
+///   be sRGB-decoded (`bg_color_f_for_face(bg, AcScRgb)`), matching OS SDR
+///   desktop white/gray after the single linear scale.
+/// - Every other two-stage arm (`SrgbToDisplay`, `P3To*`, `Direct+chain`)
+///   composites in gamma-encoded sRGB code values (`bg_color_f`), unchanged.
+pub(crate) fn intermediate_clear_color(bg: [u8; 3], arm: DisplayArm) -> D2D1_COLOR_F {
+    match arm {
+        DisplayArm::ScRgbDirect => bg_color_f_for_face(bg, OutputSurface::AcScRgb),
+        _ => bg_color_f(bg),
+    }
+}
+
+/// Validate and convert the HDR white-level multiplier (milli-units of 80 nits,
+/// `1000..=20_000`) into the linear scRGB scale factor (`sdr_white_nits / 80.0`).
+/// Returns `None` for invalid/zero white levels so the HDR arm never scales by
+/// zero or bogus driver data.
+pub(crate) fn hdr_sdr_white_scale_from_mscale(mscale: u16) -> Option<f32> {
+    if (crate::display_profile::MIN_VALID_SDR_WHITE_MSCALE
+        ..=crate::display_profile::MAX_VALID_SDR_WHITE_MSCALE)
+        .contains(&mscale)
+    {
+        Some(f32::from(mscale) / 1000.0)
+    } else {
+        None
+    }
+}
+
+/// 5×4 `D2D1_MATRIX_5X4_F` (row-major `[f32; 20]`) that scales linear RGB by
+/// `scale = sdr_white_nits / 80.0` for Windows HDR scRGB presentation while
+/// leaving alpha strictly unscaled (`A' = 1.0 * A`, bias = `0`).
+pub(crate) fn hdr_white_scale_matrix_5x4(scale: f32) -> [f32; 20] {
+    [
+        scale, 0.0, 0.0, 0.0, // R' = scale * R
+        0.0, scale, 0.0, 0.0, // G' = scale * G
+        0.0, 0.0, scale, 0.0, // B' = scale * B
+        0.0, 0.0, 0.0, 1.0, // A' = A (unscaled)
+        0.0, 0.0, 0.0, 0.0, // bias = 0
+    ]
 }
 
 /// The backend label (About line / status-bar suffix / stderr breadcrumbs):
@@ -495,17 +622,19 @@ pub(crate) fn face_format(face: OutputSurface) -> DXGI_FORMAT {
 fn upload_format(space: ContentSpace) -> DXGI_FORMAT {
     match space {
         ContentSpace::Srgb => DXGI_FORMAT_B8G8R8A8_UNORM,
-        ContentSpace::F16Srgb | ContentSpace::F16P3 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        }
     }
 }
 
 /// The bytes per pixel of [`upload_format`]'s layout — the pitch math's
-/// input (4 for BGRA8, 8 for the half quadruple; `F16P3` shares the
-/// half-quadruple layout, ADR 0004 D2).
+/// input (4 for BGRA8, 8 for the half quadruple; `F16P3` and
+/// `F16ScRgbHdr` share the half-quadruple layout).
 fn upload_bpp(space: ContentSpace) -> u32 {
     match space {
         ContentSpace::Srgb => 4,
-        ContentSpace::F16Srgb | ContentSpace::F16P3 => 8,
+        ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => 8,
     }
 }
 
@@ -637,10 +766,10 @@ struct EffectGraph {
     _effects: Vec<ID2D1Effect>,
     _src_ctx: Option<ID2D1ColorContext>,
     _dst_ctx: Option<ID2D1ColorContext>,
-    /// The lazy rebuild key: size, master space, arm AND chain (#183) —
-    /// a chain change (the toggle, once the surface ticket wires it)
-    /// re-keys the graph exactly like an intent flip.
-    built_for: (u32, u32, ContentSpace, DisplayArm, EffectChain),
+    /// The lazy rebuild key: size, master space, arm, effective chain,
+    /// AND HDR SDR-white milli-scale (non-zero ONLY on `ScRgbDirect` so
+    /// an OS SDR brightness slider change rebuilds the ColorMatrix scale).
+    built_for: (u32, u32, ContentSpace, DisplayArm, EffectChain, u16),
 }
 
 /// WHO owns a display-segment failure's recovery (#130's narrow ratchet,
@@ -668,7 +797,7 @@ pub(crate) enum DisplayFailureClass {
 /// the right ratchet.
 #[derive(Default)]
 struct DisplaySegment {
-    intent: Option<(DisplayArm, Option<std::path::PathBuf>)>,
+    intent: Option<(DisplayArm, Option<std::path::PathBuf>, u16)>,
     graph: Option<EffectGraph>,
     /// The user display-effect chain (#183): display-only, default EMPTY.
     /// A change re-keys the graph like an intent flip (the lazy builder
@@ -821,6 +950,10 @@ pub(crate) struct GpuStack {
     pub(crate) face: OutputSurface,
     /// The byte ledger (ticket's 分类记账) — observable at close.
     pub(crate) ledger: crate::tile::MemLedger,
+    /// Opt-in `RIVIV_HDR_DIAG` sequence counter and last readback signature
+    /// (zero-cost plain integers when `RIVIV_HDR_DIAG` is unset).
+    diag_seq: u32,
+    diag_last_sig: Option<(OutputSurface, DisplayArm, u16, u32, u32, bool)>,
     // NOTE: the device-loss timestamps do NOT live on the stack — the
     // ladder rebuilds the stack on every loss, and history dying with it
     // would make the 3-in-10s escalation unreachable. They sit on the
@@ -1011,6 +1144,26 @@ pub(crate) fn create(
         // stderr must stay byte-identical.
         eprintln!("riviv: output-surface=ac-scrgb");
     }
+    if hdr_diag_level() >= 1 {
+        // SAFETY: read-only descriptor/support queries on the live swapchain.
+        let sc_desc = unsafe { swapchain.GetDesc1() }.ok();
+        let cs_support = swapchain.cast::<IDXGISwapChain3>().ok().and_then(|sc3| {
+            // SAFETY: read-only color space support query on the live swapchain.
+            unsafe { sc3.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) }.ok()
+        });
+        if let Some(d) = sc_desc {
+            eprintln!(
+                "riviv-diag: gpu_create face={face:?} eff={effective:?} fmt={} size={}x{} swap_effect={} bufs={} flags={:#x} scrgb_support={}",
+                d.Format.0,
+                d.Width,
+                d.Height,
+                d.SwapEffect.0,
+                d.BufferCount,
+                d.Flags,
+                cs_support.map_or_else(|| "n/a".to_string(), |v| format!("{v:#x}")),
+            );
+        }
+    }
     // 4. Alt+Enter would race the viewer's own fullscreen toggle (design
     //    §3-4) — and the association counts per TOP-LEVEL window, hence
     //    `top`, not the child.
@@ -1112,6 +1265,8 @@ pub(crate) fn create(
             cap: cap_bytes,
             ..crate::tile::MemLedger::default()
         },
+        diag_seq: 0,
+        diag_last_sig: None,
     };
     Ok((stack, effective))
 }
@@ -1524,19 +1679,20 @@ impl GpuStack {
         &mut self,
         arm: DisplayArm,
         profile: Option<&std::path::Path>,
+        hdr_white_mscale: u16,
     ) {
         let profile = profile.map(|p| p.to_path_buf());
         if self
             .display
             .intent
             .as_ref()
-            .is_some_and(|(a, p)| *a == arm && *p == profile)
+            .is_some_and(|(a, p, ws)| *a == arm && *p == profile && *ws == hdr_white_mscale)
         {
             return; // unchanged intent: the graph (if any) stays valid
         }
-        self.display.intent = Some((arm, profile));
-        // The graph is intent-shaped (its destination context and input
-        // wiring belong to one arm/profile): drop it, rebuild lazily.
+        self.display.intent = Some((arm, profile, hdr_white_mscale));
+        // The graph is intent-shaped (its destination context, HDR white
+        // scale, and input wiring belong to one intent): drop & rebuild lazily.
         self.display.graph = None;
     }
 
@@ -1573,11 +1729,87 @@ impl GpuStack {
     /// by it): the AC arm's failures latch the face, the legacy-wide
     /// arms' re-derive, the narrow arm's degrade the sRGB segment.
     fn failure_class(&self) -> DisplayFailureClass {
-        match self.display.intent.as_ref().map(|(arm, _)| *arm) {
-            Some(DisplayArm::P3ToScRgb) => DisplayFailureClass::AcFace,
+        match self.display.intent.as_ref().map(|(arm, _, _)| *arm) {
+            Some(DisplayArm::P3ToScRgb | DisplayArm::ScRgbDirect) => DisplayFailureClass::AcFace,
             Some(DisplayArm::P3ToSrgb | DisplayArm::P3ToDisplay) => DisplayFailureClass::WideLegacy,
             _ => DisplayFailureClass::Narrow,
         }
+    }
+
+    /// Query the DXGI HDR output descriptor (`IDXGIOutput6::GetDesc1`)
+    /// matching `monitor` by walking the live `IDXGIFactory1` parent of
+    /// `self.dxgi_device` (zero static `dxgi.dll` import — pure COM
+    /// vtable calls over the existing D3D11-created DXGI device, also
+    /// finding outputs attached to secondary adapters on hybrid GPU
+    /// systems). Returns `None` if no matching `IDXGIOutput6` exists.
+    pub(crate) fn query_monitor_hdr_output(
+        &self,
+        monitor: HMONITOR,
+    ) -> Option<crate::display_profile::DxgiHdrOutput> {
+        // SAFETY: read-only parent queries on the live DXGI device and
+        // its owning factory; bounded loops terminate on DXGI_ERROR_NOT_FOUND.
+        let adapter = unsafe { self.dxgi_device.GetAdapter() }.ok()?;
+        // SAFETY: read-only COM parent query for IDXGIFactory1.
+        let mut factory: IDXGIFactory1 = unsafe { adapter.GetParent() }.ok()?;
+        // DXGI caches output descriptors (including dynamic laptop
+        // `MaxLuminance`) on `IDXGIFactory1` until a fresh factory is created
+        // after `IsCurrent()` returns FALSE (MSDN DXGI HDR best practice).
+        // SAFETY: read-only currency check on the live DXGI factory.
+        if !unsafe { factory.IsCurrent() }.as_bool()
+            && let Some(fresh) = create_fresh_dxgi_factory1()
+        {
+            if hdr_diag_level() >= 1 {
+                eprintln!("riviv-diag: dxgi_factory refreshed (IsCurrent=false)");
+            }
+            factory = fresh;
+        }
+        for a_idx in 0..32u32 {
+            // SAFETY: read-only adapter enumeration on the live factory.
+            let Ok(enum_adapter) = (unsafe { factory.EnumAdapters1(a_idx) }) else {
+                break;
+            };
+            for o_idx in 0..32u32 {
+                // SAFETY: read-only output enumeration on the live adapter.
+                let Ok(output) = (unsafe { enum_adapter.EnumOutputs(o_idx) }) else {
+                    break;
+                };
+                let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                // SAFETY: read-only descriptor query on the live IDXGIOutput6.
+                let Ok(desc) = (unsafe { output6.GetDesc1() }) else {
+                    continue;
+                };
+                if hdr_diag_level() >= 1 {
+                    eprintln!(
+                        "riviv-diag: dxgi_out a={a_idx} o={o_idx} match={} cs={} bpc={} min={:.3} max={:.3} max_full={:.3}",
+                        desc.Monitor == monitor,
+                        desc.ColorSpace.0,
+                        desc.BitsPerColor,
+                        desc.MinLuminance,
+                        desc.MaxLuminance,
+                        desc.MaxFullFrameLuminance,
+                    );
+                }
+                if desc.Monitor == monitor {
+                    let peak_f = if desc.MaxLuminance > 0.0 && desc.MaxLuminance.is_finite() {
+                        desc.MaxLuminance
+                    } else if desc.MaxFullFrameLuminance > 0.0
+                        && desc.MaxFullFrameLuminance.is_finite()
+                    {
+                        desc.MaxFullFrameLuminance
+                    } else {
+                        0.0
+                    };
+                    return Some(crate::display_profile::DxgiHdrOutput {
+                        is_hdr_colorspace: desc.ColorSpace
+                            == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        max_luminance_nits: peak_f.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// True when the effect graph is usable this frame, building it
@@ -1595,14 +1827,20 @@ impl GpuStack {
         if w == 0 || h == 0 {
             return false;
         }
-        let chain = self.display.chain;
+        let arm = self.current_arm();
+        let effective_chain = if arm == DisplayArm::ScRgbDirect {
+            EffectChain::default()
+        } else {
+            self.display.chain
+        };
+        let hdr_white_mscale = self.current_hdr_white_mscale();
         if let Some(graph) = self.display.graph.as_ref()
-            && graph.built_for == (w, h, space, self.current_arm(), chain)
+            && graph.built_for == (w, h, space, arm, effective_chain, hdr_white_mscale)
         {
             return true;
         }
         self.display.graph = None;
-        match self.build_effect_graph(w, h, space, chain) {
+        match self.build_effect_graph(w, h, space, effective_chain) {
             Ok(graph) => {
                 self.display.graph = Some(graph);
                 true
@@ -1610,18 +1848,9 @@ impl GpuStack {
             Err(e) => {
                 let class = self.failure_class();
                 // #184 Codex P1: a chain that will not build must be
-                // dropped for the session HERE. The narrow latch cannot
-                // end this failure sequence — it only re-keys the CM
-                // stage inside `display_arm`, while `pass_shape` would
-                // keep answering TwoStage for a non-empty chain, so every
-                // paint would rebuild-and-fail again (a repaint loop).
-                // Clearing the chain collapses the next paint onto the
-                // direct / CM-only shape, which succeeds — the sequence
-                // ends the way every latch's does. Ticket ② must keep the
-                // toggle's shown state reading THIS chain (the config key
-                // is persistence only), or the drop would desync (ADR
-                // 0006 D9).
-                if !self.display.chain.is_empty() {
+                // dropped for the session HERE. Never drop the user's SDR
+                // chain if `ScRgbDirect` failed (it never uses the chain).
+                if arm != DisplayArm::ScRgbDirect && !self.display.chain.is_empty() {
                     eprintln!(
                         "riviv: user effect chain dropped for the session (build failed: {e})"
                     );
@@ -1641,7 +1870,11 @@ impl GpuStack {
         self.display
             .intent
             .as_ref()
-            .map_or(DisplayArm::Direct, |(arm, _)| *arm)
+            .map_or(DisplayArm::Direct, |(arm, _, _)| *arm)
+    }
+
+    fn current_hdr_white_mscale(&self) -> u16 {
+        self.display.intent.as_ref().map_or(0, |(_, _, ws)| *ws)
     }
 
     /// The graph build (#130's applied-artifact list, #156's wide arms):
@@ -1674,6 +1907,59 @@ impl GpuStack {
     /// BEST). Everything here is device-object creation — device losses
     /// do not happen at construction; every error is a context/profile
     /// refusal the ratchets are for.
+    /// Build one linear `CLSID_D2D1ColorMatrix` scaling RGB by `scale` while
+    /// leaving alpha strictly unscaled (`CLAMP_OUTPUT = FALSE`, `PREMULTIPLIED`).
+    /// Shared by `DisplayArm::ScRgbDirect` (HDR gain-map output) and
+    /// `DisplayArm::P3ToScRgb` (when Windows HDR mode is active, so SDR/WCG P3
+    /// images match the OS SDR reference white instead of rendering at 80 nit).
+    fn create_hdr_white_scale_effect(
+        &self,
+        input: &ID2D1Image,
+        scale: f32,
+    ) -> Result<(ID2D1Effect, ID2D1Image), String> {
+        const D2D1_COLORMATRIX_PROP_COLOR_MATRIX: u32 = 0;
+        const D2D1_COLORMATRIX_PROP_ALPHA_MODE: u32 = 1;
+        const D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT: u32 = 2;
+        const D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED: u32 = 1;
+        // SAFETY: live D2D context; static CLSID.
+        let cm = unsafe { self.context.CreateEffect(&CLSID_D2D1ColorMatrix) }
+            .map_err(|e| format!("CreateEffect(ColorMatrix) failed: {e}"))?;
+        let matrix = hdr_white_scale_matrix_5x4(scale);
+        let mut matrix_bytes = [0u8; 80];
+        for (slot, val) in matrix_bytes.as_chunks_mut::<4>().0.iter_mut().zip(matrix) {
+            *slot = val.to_ne_bytes();
+        }
+        // SAFETY: property setters on the live ColorMatrix effect; each slice
+        // width matches its declared D2D1_PROPERTY_TYPE (80 B for MATRIX_5X4,
+        // 4 B for ENUM/BOOL); the caller keeps `input` and `cm` alive in the
+        // returned `EffectGraph`.
+        unsafe {
+            cm.SetValue(
+                D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+                D2D1_PROPERTY_TYPE_MATRIX_5X4,
+                &matrix_bytes,
+            )
+            .map_err(|e| format!("SetValue(ColorMatrix) failed: {e}"))?;
+            cm.SetValue(
+                D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.to_ne_bytes(),
+            )
+            .map_err(|e| format!("SetValue(ColorMatrix AlphaMode) failed: {e}"))?;
+            cm.SetValue(
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+                D2D1_PROPERTY_TYPE_BOOL,
+                &0u32.to_ne_bytes(),
+            )
+            .map_err(|e| format!("SetValue(ColorMatrix ClampOutput) failed: {e}"))?;
+            cm.SetInput(0, Some(input), false);
+        }
+        let effect_image: ID2D1Image = cm
+            .cast()
+            .map_err(|e| format!("cast ColorMatrix effect to ID2D1Image failed: {e}"))?;
+        Ok((cm, effect_image))
+    }
+
     fn build_effect_graph(
         &self,
         w: u32,
@@ -1681,22 +1967,22 @@ impl GpuStack {
         space: ContentSpace,
         chain: EffectChain,
     ) -> Result<EffectGraph, String> {
-        let (arm, profile) = match self.display.intent.as_ref() {
-            Some((arm, path)) => (*arm, path.as_deref()),
-            None => (DisplayArm::Direct, None),
+        let (arm, profile, hdr_white_mscale) = match self.display.intent.as_ref() {
+            Some((arm, path, ws)) => (*arm, path.as_deref(), *ws),
+            None => (DisplayArm::Direct, None, 0),
         };
         // The (space, arm) gate: which graph FORMS this build serves — the
         // color arms (any chain) take the ColorManagement form, a Direct
-        // arm with a non-empty chain takes the CM-less form (#183); every
-        // other pairing is a wiring bug. `pass_shape` already keeps the
-        // CM-less form off WARP (#127's inherited exclusion), so a WARP
-        // chain never reaches here.
+        // arm with a non-empty chain takes the CM-less form (#183), and
+        // `ScRgbDirect` takes the pure-linear HDR SDR-white-level scale
+        // (`CLSID_D2D1ColorMatrix`, `CLAMP_OUTPUT = FALSE`, alpha unscaled).
         let chained = !chain.is_empty();
         match (space, arm) {
             (
                 ContentSpace::F16P3,
                 DisplayArm::P3ToSrgb | DisplayArm::P3ToDisplay | DisplayArm::P3ToScRgb,
             ) => {}
+            (ContentSpace::F16ScRgbHdr, DisplayArm::ScRgbDirect) => {}
             (ContentSpace::Srgb | ContentSpace::F16Srgb, DisplayArm::SrgbToDisplay) => {}
             (ContentSpace::Srgb | ContentSpace::F16Srgb, DisplayArm::Direct) if chained => {}
             _ => {
@@ -1731,6 +2017,28 @@ impl GpuStack {
             .cast()
             .map_err(|e| format!("cast intermediate to ID2D1Image failed: {e}"))?;
         drop(intermediate); // the Image reference keeps the object alive
+
+        // HDR scRGB direct presentation arm (ADR 0011): multiply linear
+        // relative-to-SDR-white RGB once by `sdr_white_nits / 80.0` via
+        // `CLSID_D2D1ColorMatrix` (`CLAMP_OUTPUT = FALSE`, alpha unscaled)
+        // so scRGB 1.0 = 80 nit maps user SDR white (and background) to the
+        // actual OS SDR white level while preserving >1.0 HDR highlights and
+        // <0.0 wide-gamut values without ColorManagement or SDR clamping.
+        if arm == DisplayArm::ScRgbDirect {
+            let scale = hdr_sdr_white_scale_from_mscale(hdr_white_mscale).ok_or_else(|| {
+                format!("invalid HDR SDR white level mscale={hdr_white_mscale} for ScRgbDirect")
+            })?;
+            let (cm, effect_image) =
+                self.create_hdr_white_scale_effect(&intermediate_img, scale)?;
+            return Ok(EffectGraph {
+                intermediate: intermediate_img,
+                effect_image,
+                _effects: vec![cm],
+                _src_ctx: None,
+                _dst_ctx: None,
+                built_for: (w, h, space, arm, EffectChain::default(), hdr_white_mscale),
+            });
+        }
         // The user chain's stage (#183, ADR 0006 D4): wired BEFORE the
         // ColorManagement effect, so the convolution runs in the master's
         // gamma-like encoding domain on every arm (BGRA8 code values /
@@ -1919,7 +2227,7 @@ impl GpuStack {
                 _effects: effects,
                 _src_ctx: None,
                 _dst_ctx: None,
-                built_for: (w, h, space, arm, chain),
+                built_for: (w, h, space, arm, chain, 0),
             });
         }
         // SAFETY: the context is live; the CLSID is a static constant.
@@ -1944,6 +2252,11 @@ impl GpuStack {
                     )
                 }
                 .map_err(|e| format!("CreateColorContext(P3 container) failed: {e}"))?
+            }
+            ContentSpace::F16ScRgbHdr => {
+                return Err(
+                    "effect graph cannot serve F16ScRgbHdr — direct scRGB arm wiring bug".into(),
+                );
             }
         };
         // The DESTINATION context: the arm decides.
@@ -1975,9 +2288,9 @@ impl GpuStack {
                 }
                 .map_err(|e| format!("CreateColorContext(scRGB) failed: {e}"))?
             }
-            // The gate and the CM-less early exit above kept both arms
+            // The gate and the CM-less early exit above kept these arms
             // out of here; this branch is the unreachable-cell defense.
-            DisplayArm::Direct | DisplayArm::WideBlank => {
+            DisplayArm::Direct | DisplayArm::ScRgbDirect | DisplayArm::WideBlank => {
                 return Err(format!(
                     "effect graph cannot serve the {arm:?} arm — display intent wiring bug"
                 ));
@@ -2044,17 +2357,37 @@ impl GpuStack {
                 false,
             );
         }
-        let effect_image: ID2D1Image = effect
+        let mut effect_image: ID2D1Image = effect
             .cast()
             .map_err(|e| format!("cast effect to ID2D1Image failed: {e}"))?;
         effects.push(effect);
+        // Under Windows HDR active mode (`hdr_active == true`, `hdr_white_mscale > 1000`),
+        // `ColorManagement(P3 -> scRGB)` emits linear scRGB where white = 1.0 = 80 nit.
+        // Append the linear RGB white-level scale (`sdr_white_nits / 80.0`,
+        // `CLAMP_OUTPUT = FALSE`, alpha unscaled) so Display P3 SDR/WCG images and
+        // their backgrounds match OS SDR white (e.g. 220 nit -> 2.75) instead of
+        // rendering dimmed at 80 nit. Under ACM-SDR (`hdr_white_mscale == 0`) or
+        // 80-nit HDR (`1000`), skip the extra effect (bit-identical to pre-#241).
+        if arm == DisplayArm::P3ToScRgb
+            && hdr_white_mscale > crate::display_profile::MIN_VALID_SDR_WHITE_MSCALE
+            && let Some(scale) = hdr_sdr_white_scale_from_mscale(hdr_white_mscale)
+        {
+            let (cm, scaled_img) = self.create_hdr_white_scale_effect(&effect_image, scale)?;
+            effects.push(cm);
+            effect_image = scaled_img;
+        }
+        let built_mscale = if arm == DisplayArm::P3ToScRgb {
+            hdr_white_mscale
+        } else {
+            0
+        };
         Ok(EffectGraph {
             intermediate: intermediate_img,
             effect_image,
             _effects: effects,
             _src_ctx: Some(src_ctx),
             _dst_ctx: Some(dst_ctx),
-            built_for: (w, h, space, arm, chain),
+            built_for: (w, h, space, arm, chain, built_mscale),
         })
     }
 
@@ -2270,7 +2603,10 @@ impl GpuStack {
                     | DisplayArm::SrgbToDisplay
                     | DisplayArm::P3ToSrgb
                     | DisplayArm::P3ToDisplay
-            ) | (OutputSurface::AcScRgb, DisplayArm::P3ToScRgb)
+            ) | (
+                OutputSurface::AcScRgb,
+                DisplayArm::P3ToScRgb | DisplayArm::ScRgbDirect
+            )
         )
     }
 
@@ -2281,7 +2617,7 @@ impl GpuStack {
     /// face-arm gate lives in `draw_pass` — this pass receives an already
     /// gated plan (a mismatch arrives as `None`, the blank letterbox).
     fn direct_pass(&mut self, bg: [u8; 3], plan: Option<&DrawPlan>) -> Result<(), DrawFailure> {
-        let clear = bg_color_f_for_face(bg, self.face);
+        let clear = bg_color_f_for_face_scaled(bg, self.face, self.current_hdr_white_mscale());
         // SAFETY: same liveness contract as every pass — the context and
         // (when the scene draws) the uploaded bitmaps are live; every
         // rectangle/parameter outlives the calls; nothing pumps.
@@ -2339,7 +2675,7 @@ impl GpuStack {
             // Phase 1: the composite, into the intermediate.
             self.context.SetTarget(Some(&graph.intermediate));
             self.context.BeginDraw();
-            self.draw_scene(bg_color_f(bg), plan);
+            self.draw_scene(intermediate_clear_color(bg, arm), plan);
             if let Err(e) = self.context.EndDraw(None, None) {
                 let failure = DrawFailure::classify(e);
                 self.restore_target();
@@ -2358,7 +2694,7 @@ impl GpuStack {
                 D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
-            if arm == DisplayArm::P3ToScRgb {
+            if matches!(arm, DisplayArm::P3ToScRgb | DisplayArm::ScRgbDirect) {
                 // The P-E probe's timing contract: BeginDraw→Draw→Flush→
                 // EndDraw. A Flush failure classifies exactly like an
                 // EndDraw one (loss → the ladder; anything else → the
@@ -2430,7 +2766,7 @@ impl GpuStack {
     /// degrade: the previous frame must not linger behind a failed adopt).
     fn present_clear(&mut self, bg: [u8; 3]) -> PaintOutcome {
         match self.draw_pass(bg, None) {
-            Ok(()) => present(&self.swapchain),
+            Ok(()) => self.present_with_diag("clear", None),
             Err(e) => self.draw_failure_outcome(e),
         }
     }
@@ -2440,8 +2776,223 @@ impl GpuStack {
     /// Present(0,0). The rw>0&&rh>0 guard lives in the shared pass.
     fn draw_frame(&mut self, plan: &DrawPlan) -> PaintOutcome {
         match self.draw_pass(plan.bg, Some(plan)) {
-            Ok(()) => present(&self.swapchain),
+            Ok(()) => self.present_with_diag("frame", Some(plan)),
             Err(e) => self.draw_failure_outcome(e),
+        }
+    }
+
+    /// Normal Present wrapper with opt-in `RIVIV_HDR_DIAG` telemetry.
+    /// When `RIVIV_HDR_DIAG` is unset (level 0), forwards straight to
+    /// `present(&self.swapchain)` with zero extra allocations or GPU work.
+    fn present_with_diag(&mut self, kind: &str, plan: Option<&DrawPlan>) -> PaintOutcome {
+        let diag = hdr_diag_level();
+        if diag == 0 {
+            return present(&self.swapchain);
+        }
+        self.diag_seq = self.diag_seq.saturating_add(1);
+        let arm = self.current_arm();
+        let mscale = self.current_hdr_white_mscale();
+        let shape = crate::transform_stage::pass_shape(self.backend_kind, arm, self.display.chain);
+        // SAFETY: read-only target size query on the live context.
+        let px_size = unsafe { self.context.GetPixelSize() };
+        let cw = px_size.width;
+        let ch = px_size.height;
+        // SAFETY: read-only swapchain descriptor query on the live swapchain.
+        let sc_desc = unsafe { self.swapchain.GetDesc1() }.ok();
+        let (sc_fmt, sc_w, sc_h) = sc_desc.map_or((0, 0, 0), |d| (d.Format.0, d.Width, d.Height));
+        let scale = hdr_sdr_white_scale_from_mscale(mscale).unwrap_or(1.0);
+        let rect_str = match plan {
+            Some(p) => format!("({},{},{}x{})", p.dx, p.dy, p.rw, p.rh),
+            None => "none".to_string(),
+        };
+        if diag >= 2 {
+            let sig = (self.face, arm, mscale, cw, ch, plan.is_some());
+            if self.diag_seq <= 6 || self.diag_last_sig != Some(sig) {
+                self.diag_last_sig = Some(sig);
+                self.diag_log_backbuffer_stats(cw, ch, plan, scale);
+            }
+        }
+        // SAFETY: shared reference guarantees swapchain is live; flags 0.
+        let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) };
+        eprintln!(
+            "riviv-diag: present seq={} kind={} backend={} face={:?} sc_fmt={} sc={}x{} target={}x{} space={:?} arm={:?} shape={:?} mscale={} scale={:.3} rect={} present_hr={:#010x}",
+            self.diag_seq,
+            kind,
+            self.backend,
+            self.face,
+            sc_fmt,
+            sc_w,
+            sc_h,
+            cw,
+            ch,
+            self.frame_space,
+            arm,
+            shape,
+            mscale,
+            scale,
+            rect_str,
+            hr.0 as u32,
+        );
+        if is_device_loss(hr) {
+            PaintOutcome::DeviceLost
+        } else if hr.is_err() {
+            eprintln!(
+                "riviv: Present returned {:#010x} — unrecoverable renderer error, no fallback renderer left",
+                hr.0 as u32
+            );
+            PaintOutcome::Unrecoverable { hr: hr.0 }
+        } else {
+            PaintOutcome::Painted
+        }
+    }
+
+    /// Read-only anonymized backbuffer luminance quantiles right before real
+    /// `Present(0,0)` (used ONLY when `RIVIV_HDR_DIAG=2`). Does not draw or
+    /// mutate the backbuffer.
+    fn diag_log_backbuffer_stats(
+        &mut self,
+        cw: u32,
+        ch: u32,
+        plan: Option<&DrawPlan>,
+        white_scale: f32,
+    ) {
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        match self.dump_readback(cw, ch) {
+            Ok(DumpPixels::ScRgbHalves { w, h, halves }) => {
+                let bg_px = (
+                    crate::pixels::f16_bits_to_f32(halves[0]),
+                    crate::pixels::f16_bits_to_f32(halves[1]),
+                    crate::pixels::f16_bits_to_f32(halves[2]),
+                    crate::pixels::f16_bits_to_f32(halves[3]),
+                );
+                let mut non_finite = 0usize;
+                let mut bad_alpha = 0usize;
+                let mut img_ys: Vec<f32> = Vec::new();
+                let (x0, y0, x1, y1) = match plan {
+                    Some(p) => (
+                        p.dx.clamp(0, w as i32) as u32,
+                        p.dy.clamp(0, h as i32) as u32,
+                        (p.dx + p.rw).clamp(0, w as i32) as u32,
+                        (p.dy + p.rh).clamp(0, h as i32) as u32,
+                    ),
+                    None => (0, 0, 0, 0),
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = ((y * w + x) as usize) * 4;
+                        let r = crate::pixels::f16_bits_to_f32(halves[o]);
+                        let g = crate::pixels::f16_bits_to_f32(halves[o + 1]);
+                        let b = crate::pixels::f16_bits_to_f32(halves[o + 2]);
+                        let a = crate::pixels::f16_bits_to_f32(halves[o + 3]);
+                        if !(r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite()) {
+                            non_finite += 1;
+                            continue;
+                        }
+                        if (a - 1.0).abs() > 0.02 {
+                            bad_alpha += 1;
+                        }
+                        if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            img_ys.push(lum);
+                        }
+                    }
+                }
+                if img_ys.is_empty() {
+                    eprintln!(
+                        "riviv-diag: pre_present_fp16 seq={} bg_abs=({:.4},{:.4},{:.4},a={:.4}) non_finite={} bad_alpha={} img_px=0",
+                        self.diag_seq, bg_px.0, bg_px.1, bg_px.2, bg_px.3, non_finite, bad_alpha
+                    );
+                } else {
+                    img_ys.sort_by(|a, b| a.total_cmp(b));
+                    let n = img_ys.len();
+                    let q = |p: f64| img_ys[((n - 1) as f64 * p).round() as usize];
+                    let p10 = q(0.10);
+                    let p50 = q(0.50);
+                    let p95 = q(0.95);
+                    let p99 = q(0.99);
+                    let ymax = img_ys[n - 1];
+                    let ws = white_scale.max(1e-6);
+                    let gt_sdr = img_ys.iter().filter(|&&y| y > ws * 1.005).count();
+                    let gt_80 = img_ys.iter().filter(|&&y| y > 1.005).count();
+                    eprintln!(
+                        "riviv-diag: pre_present_fp16 seq={} bg_abs=({:.4},{:.4},{:.4},a={:.4}) non_finite={} bad_alpha={} img_px={} absY(p10={:.4},p50={:.4},p95={:.4},p99={:.4},max={:.4}) relY(p10={:.4},p50={:.4},p95={:.4},p99={:.4},max={:.4}) gt_sdr_white={:.2}% gt_80nit={:.2}% max_sig_nit={:.1}",
+                        self.diag_seq,
+                        bg_px.0,
+                        bg_px.1,
+                        bg_px.2,
+                        bg_px.3,
+                        non_finite,
+                        bad_alpha,
+                        n,
+                        p10,
+                        p50,
+                        p95,
+                        p99,
+                        ymax,
+                        p10 / ws,
+                        p50 / ws,
+                        p95 / ws,
+                        p99 / ws,
+                        ymax / ws,
+                        100.0 * gt_sdr as f64 / n as f64,
+                        100.0 * gt_80 as f64 / n as f64,
+                        ymax * 80.0,
+                    );
+                }
+            }
+            Ok(DumpPixels::Rgba8 { w, h, rgba }) => {
+                let bg_px = (rgba[0], rgba[1], rgba[2], rgba[3]);
+                let (x0, y0, x1, y1) = match plan {
+                    Some(p) => (
+                        p.dx.clamp(0, w as i32) as u32,
+                        p.dy.clamp(0, h as i32) as u32,
+                        (p.dx + p.rw).clamp(0, w as i32) as u32,
+                        (p.dy + p.rh).clamp(0, h as i32) as u32,
+                    ),
+                    None => (0, 0, 0, 0),
+                };
+                let mut img_ys: Vec<f32> = Vec::new();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let o = ((y * w + x) as usize) * 4;
+                        let r = crate::pixels::srgb_decode(f32::from(rgba[o]) / 255.0);
+                        let g = crate::pixels::srgb_decode(f32::from(rgba[o + 1]) / 255.0);
+                        let b = crate::pixels::srgb_decode(f32::from(rgba[o + 2]) / 255.0);
+                        img_ys.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+                    }
+                }
+                if img_ys.is_empty() {
+                    eprintln!(
+                        "riviv-diag: pre_present_rgba8 seq={} bg_u8=({},{},{},a={}) img_px=0",
+                        self.diag_seq, bg_px.0, bg_px.1, bg_px.2, bg_px.3
+                    );
+                } else {
+                    img_ys.sort_by(|a, b| a.total_cmp(b));
+                    let n = img_ys.len();
+                    let q = |p: f64| img_ys[((n - 1) as f64 * p).round() as usize];
+                    eprintln!(
+                        "riviv-diag: pre_present_rgba8 seq={} bg_u8=({},{},{},a={}) img_px={} linY(p10={:.4},p50={:.4},p95={:.4},max={:.4})",
+                        self.diag_seq,
+                        bg_px.0,
+                        bg_px.1,
+                        bg_px.2,
+                        bg_px.3,
+                        n,
+                        q(0.10),
+                        q(0.50),
+                        q(0.95),
+                        img_ys[n - 1],
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "riviv-diag: pre_present_readback seq={} err={e}",
+                    self.diag_seq
+                );
+            }
         }
     }
 
@@ -2507,6 +3058,17 @@ impl GpuStack {
                 .ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
         }
         .map_err(|e| format!("ResizeBuffers({wide}x{high}) failed: {e}"))?;
+        // Defensively re-assert the scRGB color space declaration across
+        // ResizeBuffers on the AC face so resizing can never drop or drift it.
+        if self.face == OutputSurface::AcScRgb {
+            let sc3: IDXGISwapChain3 = self
+                .swapchain
+                .cast()
+                .map_err(|e| format!("resize cast to IDXGISwapChain3 failed: {e}"))?;
+            // SAFETY: the QI'd swapchain is live; plain enum value.
+            unsafe { sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) }
+                .map_err(|e| format!("resize SetColorSpace1(scRGB) failed: {e}"))?;
+        }
         // SAFETY: read-only buffer query on the live swapchain.
         let surface: IDXGISurface = unsafe { self.swapchain.GetBuffer(0) }
             .map_err(|e| format!("resize GetBuffer(0) failed: {e}"))?;
@@ -2535,6 +3097,15 @@ impl GpuStack {
             self.context.SetTarget(Some(&target));
         }
         self.target = Some(target);
+        if hdr_diag_level() >= 1 {
+            // SAFETY: read-only descriptor query on the live swapchain.
+            let post = unsafe { self.swapchain.GetDesc1() }.ok();
+            let (fmt, sw, sh) = post.map_or((0, 0, 0), |d| (d.Format.0, d.Width, d.Height));
+            eprintln!(
+                "riviv-diag: gpu_resize req={wide}x{high} face={:?} post_fmt={fmt} post_size={sw}x{sh}",
+                self.face
+            );
+        }
         Ok(())
     }
 
@@ -2914,7 +3485,7 @@ pub(crate) fn paint_d2d(view: HWND, owner: HWND) -> PaintOutcome {
         // gpu borrow (the same computation the dump path runs). #156: the
         // intent is the EXECUTED ARM (the table run through the ratchets
         // and the live face's clamp) plus the profile file, not a bool.
-        let (display_arm, display_profile) = crate::window::display_intent(state);
+        let (display_arm, display_profile, hdr_white_mscale) = crate::window::display_intent(state);
         let Some(gpu) = state.gpu.as_mut() else {
             // No stack: reachable on the same WM_PAINT whose
             // gpu_rebuild_if_due just deferred a fatal (the router calls
@@ -2935,7 +3506,7 @@ pub(crate) fn paint_d2d(view: HWND, owner: HWND) -> PaintOutcome {
         // #130: one channel, both draw paths — the intent sync happens
         // before EVERY draw this paint (draw_frame and present_clear
         // alike), so even the blank-letterbox arm stays in the segment.
-        gpu.sync_display_intent(display_arm, display_profile.as_deref());
+        gpu.sync_display_intent(display_arm, display_profile.as_deref(), hdr_white_mscale);
         let outcome = match (&plan, state.image.as_ref()) {
             (Some((plan, mw, mh, space)), Some(image)) => {
                 // The CPU level source (master + mip cache) — a disjoint
@@ -3632,5 +4203,598 @@ mod tests {
             0.0,
             "THRESHOLD -0.1 clamps to the floor (1.5 was the prior value)"
         );
+    }
+
+    #[test]
+    fn hdr_white_scale_matrix_scales_rgb_only_leaves_alpha_unscaled_and_rejects_invalid_levels() {
+        // Valid OS SDR white levels (80, 124, 220, 300 nit) -> exact linear scRGB scale.
+        assert_eq!(hdr_sdr_white_scale_from_mscale(1000), Some(1.0));
+        assert_eq!(hdr_sdr_white_scale_from_mscale(1550), Some(1.55));
+        assert_eq!(hdr_sdr_white_scale_from_mscale(2750), Some(2.75));
+        assert_eq!(hdr_sdr_white_scale_from_mscale(3750), Some(3.75));
+        // Zero / below-80-nit / absurd white levels are rejected.
+        assert_eq!(hdr_sdr_white_scale_from_mscale(0), None);
+        assert_eq!(hdr_sdr_white_scale_from_mscale(999), None);
+        assert_eq!(hdr_sdr_white_scale_from_mscale(20_001), None);
+
+        // Matrix evaluation `[R G B A 1] * M` across 80 nit (1.0x), 220 nit (2.75x),
+        // and 300 nit (3.75x): RGB scales linearly (preserving >1.0 highlights & <0.0
+        // wide gamut), alpha is NEVER scaled (tested for 0.0, 0.5, 1.0).
+        let apply = |m: &[f32; 20], rgba: [f32; 4]| -> [f32; 4] {
+            let mut out = [0.0f32; 4];
+            for col in 0..4 {
+                out[col] = rgba[0] * m[col]
+                    + rgba[1] * m[4 + col]
+                    + rgba[2] * m[8 + col]
+                    + rgba[3] * m[12 + col]
+                    + m[16 + col];
+            }
+            out
+        };
+        for &scale in &[1.0f32, 2.75, 3.75] {
+            let m = hdr_white_scale_matrix_5x4(scale);
+            // Neutral SDR white (1,1,1,1) -> (scale, scale, scale, 1.0)
+            assert_eq!(apply(&m, [1.0, 1.0, 1.0, 1.0]), [scale, scale, scale, 1.0]);
+            // HDR highlight + wide-gamut negative channel + partial alpha 0.5
+            let res = apply(&m, [2.8716, 0.5, -0.058, 0.5]);
+            assert!((res[0] - 2.8716 * scale).abs() < 1e-4);
+            assert!((res[1] - 0.5 * scale).abs() < 1e-5);
+            assert!((res[2] - (-0.058) * scale).abs() < 1e-5);
+            assert_eq!(res[3], 0.5, "alpha must never be scaled by white level");
+            assert_eq!(apply(&m, [0.0, 0.0, 0.0, 0.0])[3], 0.0);
+        }
+
+        // Phase-1 intermediate clear color: ScRgbDirect uses linear srgb_decode
+        // (scaled once in Phase 2 to match OS SDR white), whereas all ColorManagement
+        // arms keep gamma code values verbatim.
+        let mid = [128u8, 128, 128];
+        let hdr_clear = intermediate_clear_color(mid, DisplayArm::ScRgbDirect);
+        let lin_mid = crate::pixels::srgb_decode(128.0 / 255.0);
+        assert!((hdr_clear.r - lin_mid).abs() < 1e-6);
+        assert_eq!(hdr_clear.a, 1.0);
+        let white_hdr = intermediate_clear_color([255, 255, 255], DisplayArm::ScRgbDirect);
+        assert_eq!(
+            (white_hdr.r, white_hdr.g, white_hdr.b, white_hdr.a),
+            (1.0, 1.0, 1.0, 1.0)
+        );
+        for arm in [
+            DisplayArm::Direct,
+            DisplayArm::SrgbToDisplay,
+            DisplayArm::P3ToSrgb,
+            DisplayArm::P3ToDisplay,
+            DisplayArm::P3ToScRgb,
+        ] {
+            assert_eq!(intermediate_clear_color(mid, arm), bg_color_f(mid));
+        }
+
+        // Direct Clear scaling on AcScRgb under HDR active (220 nit -> 2.75x) vs
+        // ACM-SDR (mscale=0 -> 1.0x) vs Legacy face (always unscaled code values).
+        let ac_hdr_white =
+            bg_color_f_for_face_scaled([255, 255, 255], OutputSurface::AcScRgb, 2750);
+        assert_eq!(
+            (
+                ac_hdr_white.r,
+                ac_hdr_white.g,
+                ac_hdr_white.b,
+                ac_hdr_white.a
+            ),
+            (2.75, 2.75, 2.75, 1.0)
+        );
+        let ac_acm_white = bg_color_f_for_face_scaled([255, 255, 255], OutputSurface::AcScRgb, 0);
+        assert_eq!(
+            (
+                ac_acm_white.r,
+                ac_acm_white.g,
+                ac_acm_white.b,
+                ac_acm_white.a
+            ),
+            (1.0, 1.0, 1.0, 1.0)
+        );
+        let legacy_white = bg_color_f_for_face_scaled([255, 255, 255], OutputSurface::Legacy, 2750);
+        assert_eq!(legacy_white, bg_color_f([255, 255, 255]));
+    }
+
+    /// Same-process real-GPU + real-acceptance-photo hot-transition verification
+    /// for `activeColorMode=HDR`, `SDRWhiteLevel=2750 (220 nit)`, and dynamic
+    /// laptop peak `211.2 -> 942.857 -> 211.2 -> 942.857` (test-only injected
+    /// DXGI peak, zero OS setting modifications, zero production switches):
+    /// `RIVIV_HEIC_HDR_SAMPLE=<path> cargo test --release hdr_peak_hot_transition_211_943_211_real_gpu -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hdr_peak_hot_transition_211_943_211_real_gpu() {
+        use std::sync::atomic::AtomicBool;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::PCWSTR;
+
+        use crate::display_profile::{DxgiHdrOutput, compute_hdr_cap, freshness_changed_with_hdr};
+        use crate::loader::{DecodeEnv, LoadReply};
+        use crate::transform_stage::{AcState, DisplayProfileQuery, DisplayProfileSpace};
+        use crate::window::{
+            HdrRederiveAction, HdrRederiveInput, hdr_decode_inputs_changed, plan_hdr_rederive,
+            resolve_display_intent_for_hdr,
+        };
+
+        let sample_path =
+            std::env::var("RIVIV_HEIC_HDR_SAMPLE").expect("RIVIV_HEIC_HDR_SAMPLE must be set");
+        let bytes = std::fs::read(&sample_path).expect("read HDR sample");
+        let term = AtomicBool::new(false);
+
+        let decode_for_cap = |cap: crate::display_profile::HdrDisplayCap| {
+            let env = DecodeEnv {
+                background: [255, 255, 255],
+                icm: true,
+                backend: Backend::Hardware,
+                wide_allowed: true,
+                viewport: (640, 480),
+                hdr_headroom_stops: cap.headroom_stops(),
+            };
+            let mut out = Vec::new();
+            crate::loader::decode_bytes_to_sink(&bytes, env, &term, None, &mut |r| out.push(r));
+            assert_eq!(out.len(), 2, "expected [FirstFrame, Complete]");
+            assert!(matches!(out[1], LoadReply::Complete));
+            match out.into_iter().next() {
+                Some(LoadReply::FirstFrame { frame, .. }) => frame,
+                other => panic!("expected FirstFrame, got {other:?}"),
+            }
+        };
+
+        // Hidden 640x480 test HWND — no visible window flash, no OS setting changes.
+        // SAFETY: built-in STATIC class, hidden WS_POPUP; destroyed before test exit.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("CreateWindowExW(STATIC) failed");
+
+        struct HwndGuard(HWND);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test HWND created above.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _guard = HwndGuard(hwnd);
+
+        let low = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750), // 220 nit
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 211, // 211.2 rounded
+            }),
+        );
+        let high = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750), // 220 nit unchanged
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 943, // 942.857 rounded
+            }),
+        );
+        assert!(low.hdr_active && high.hdr_active);
+        assert_eq!(low.headroom_stops(), 0.0);
+        assert_eq!(low.effective_white_mscale(), 0);
+        assert_eq!(low.hdr_white_mscale(), 2750);
+        assert!((high.headroom_stops() - 2.100).abs() < 0.002);
+        assert_eq!(high.effective_white_mscale(), 2750);
+        assert_eq!(high.hdr_white_mscale(), 2750);
+
+        let (mut gpu, eff) = create(
+            hwnd,
+            hwnd,
+            RendererKind::D2d,
+            OutputSurface::AcScRgb,
+            ContentSpace::F16P3,
+        )
+        .expect("hardware AcScRgb GpuStack create failed");
+        assert_eq!(eff, RendererKind::D2d);
+
+        let measure_fp16 = |halves: &[u16], w: u32, h: u32, plan: Option<&DrawPlan>, ws: f32| {
+            let bg = (
+                crate::pixels::f16_bits_to_f32(halves[0]),
+                crate::pixels::f16_bits_to_f32(halves[1]),
+                crate::pixels::f16_bits_to_f32(halves[2]),
+                crate::pixels::f16_bits_to_f32(halves[3]),
+            );
+            let mut non_finite = 0usize;
+            let mut bad_alpha = 0usize;
+            let mut ys = Vec::new();
+            let (x0, y0, x1, y1) = match plan {
+                Some(p) => (
+                    p.dx.clamp(0, w as i32) as u32,
+                    p.dy.clamp(0, h as i32) as u32,
+                    (p.dx + p.rw).clamp(0, w as i32) as u32,
+                    (p.dy + p.rh).clamp(0, h as i32) as u32,
+                ),
+                None => (0, 0, 0, 0),
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) as usize) * 4;
+                    let r = crate::pixels::f16_bits_to_f32(halves[o]);
+                    let g = crate::pixels::f16_bits_to_f32(halves[o + 1]);
+                    let b = crate::pixels::f16_bits_to_f32(halves[o + 2]);
+                    let a = crate::pixels::f16_bits_to_f32(halves[o + 3]);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite()) {
+                        non_finite += 1;
+                        continue;
+                    }
+                    if (a - 1.0).abs() > 0.02 {
+                        bad_alpha += 1;
+                    }
+                    if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                        ys.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+                    }
+                }
+            }
+            ys.sort_by(|a, b| a.total_cmp(b));
+            let (p50, p95, max_y, gt_sdr_pct) = if ys.is_empty() {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                let n = ys.len();
+                let q = |p: f64| ys[((n - 1) as f64 * p).round() as usize];
+                let gt = ys.iter().filter(|&&v| v > ws * 1.005).count();
+                (q(0.50), q(0.95), ys[n - 1], 100.0 * gt as f64 / n as f64)
+            };
+            (bg, non_finite, bad_alpha, p50, p95, max_y, gt_sdr_pct)
+        };
+
+        let make_plan = |mw: u32, mh: u32| {
+            // Fit 3072x4096 inside 640x480 -> 360x480 centered at dx=140, dy=0.
+            let rh = 480i32;
+            let rw = ((i64::from(mw) * i64::from(rh)) / i64::from(mh)) as i32;
+            DrawPlan {
+                bg: [255, 255, 255],
+                dx: (640 - rw) / 2,
+                dy: 0,
+                rw,
+                rh,
+                cw: 640,
+                ch: 480,
+                interp: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            }
+        };
+
+        let mut cache = crate::mip::LevelCache::new(crate::mip::LEVEL_CACHE_BYTES);
+        let query = DisplayProfileQuery::Profile(DisplayProfileSpace::Custom);
+
+        // ---- Phase 1: Low (peak=211.2 <= sdr_white=220) ----
+        let f_low1 = decode_for_cap(low);
+        assert_eq!(f_low1.content_space, ContentSpace::F16P3);
+        assert!(
+            f_low1.has_gain_map(),
+            "low-peak SDR fallback must keep has_gain_map"
+        );
+        let raw_arm1 = crate::transform_stage::display_arm(
+            Backend::Hardware,
+            query,
+            AcState::On,
+            f_low1.content_space,
+            false,
+            false,
+            false,
+            gpu.face,
+        );
+        let (arm1, ms1) = resolve_display_intent_for_hdr(raw_arm1, gpu.face, low);
+        assert_eq!((arm1, ms1), (DisplayArm::P3ToScRgb, 2750));
+        gpu.sync_display_intent(arm1, None, ms1);
+        let plan1 = make_plan(f_low1.width, f_low1.height);
+        let mut src1 = MasterLevels {
+            master: Some(&f_low1),
+            cache: &mut cache,
+            frame_gen: 1,
+        };
+        gpu.prepare(
+            1,
+            (f_low1.width, f_low1.height),
+            f_low1.content_space,
+            &plan1,
+            Diagnostics::default(),
+            &mut src1,
+        )
+        .expect("phase 1 prepare");
+        gpu.draw_pass(plan1.bg, Some(&plan1))
+            .expect("phase 1 draw_pass");
+        let DumpPixels::ScRgbHalves { w, h, halves } =
+            gpu.dump_readback(640, 480).expect("phase 1 readback")
+        else {
+            panic!("expected FP16 readback");
+        };
+        // SAFETY: live test swapchain.
+        let hr1 = unsafe { gpu.swapchain.Present(0, DXGI_PRESENT(0)) };
+        assert!(hr1.is_ok(), "phase 1 Present failed: {hr1:?}");
+        assert!(gpu.take_display_failure().is_none());
+        let (bg1, nf1, ba1, p50_1, p95_1, max_1, gt1) =
+            measure_fp16(&halves, w, h, Some(&plan1), 2.75);
+        println!(
+            "[HOT-PHASE-1 LOW 211] space={:?} has_gm={} arm={arm1:?} mscale={ms1} bg=({:.4},{:.4},{:.4},a={:.4}) nf={nf1} ba={ba1} absY(p50={:.4},p95={:.4},max={:.4}) relY_max={:.4} gt_sdr={:.2}%",
+            f_low1.content_space,
+            f_low1.has_gain_map(),
+            bg1.0,
+            bg1.1,
+            bg1.2,
+            bg1.3,
+            p50_1,
+            p95_1,
+            max_1,
+            max_1 / 2.75,
+            gt1
+        );
+        assert_eq!((nf1, ba1), (0, 0));
+        assert!((bg1.0 - 2.75).abs() < 0.01 && (bg1.3 - 1.0).abs() < 0.01);
+        assert!(
+            (max_1 - 2.75).abs() < 0.05,
+            "phase 1 P3 SDR max must be ~2.75, got {max_1}"
+        );
+        assert_eq!(gt1, 0.0);
+
+        // ---- Phase 2: Hot transition Low (211.2) -> High (942.857) ----
+        assert!(freshness_changed_with_hdr(
+            Some("p"),
+            Some("p"),
+            AcState::On,
+            AcState::On,
+            low,
+            high
+        ));
+        assert!(hdr_decode_inputs_changed(low, high));
+        let rederive_up = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: f_low1.has_gain_map(),
+            current_is_scrgb: false,
+            hdr_usable: true,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: true,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert!(rederive_up.drop_last_cache && rederive_up.drop_preload);
+        assert_eq!(rederive_up.action, HdrRederiveAction::Refresh);
+
+        let f_high = decode_for_cap(high);
+        assert_eq!(f_high.content_space, ContentSpace::F16ScRgbHdr);
+        assert!(f_high.has_gain_map());
+        let raw_arm2 = crate::transform_stage::display_arm(
+            Backend::Hardware,
+            query,
+            AcState::On,
+            f_high.content_space,
+            false,
+            false,
+            false,
+            gpu.face,
+        );
+        let (arm2, ms2) = resolve_display_intent_for_hdr(raw_arm2, gpu.face, high);
+        assert_eq!((arm2, ms2), (DisplayArm::ScRgbDirect, 2750));
+        gpu.sync_display_intent(arm2, None, ms2);
+        let plan2 = make_plan(f_high.width, f_high.height);
+        let mut src2 = MasterLevels {
+            master: Some(&f_high),
+            cache: &mut cache,
+            frame_gen: 2,
+        };
+        gpu.prepare(
+            2,
+            (f_high.width, f_high.height),
+            f_high.content_space,
+            &plan2,
+            Diagnostics::default(),
+            &mut src2,
+        )
+        .expect("phase 2 prepare");
+        gpu.draw_pass(plan2.bg, Some(&plan2))
+            .expect("phase 2 draw_pass");
+        let DumpPixels::ScRgbHalves { w, h, halves } =
+            gpu.dump_readback(640, 480).expect("phase 2 readback")
+        else {
+            panic!("expected FP16 readback");
+        };
+        // SAFETY: live test swapchain.
+        let hr2 = unsafe { gpu.swapchain.Present(0, DXGI_PRESENT(0)) };
+        assert!(hr2.is_ok(), "phase 2 Present failed: {hr2:?}");
+        assert!(gpu.take_display_failure().is_none());
+        let (bg2, nf2, ba2, p50_2, p95_2, max_2, gt2) =
+            measure_fp16(&halves, w, h, Some(&plan2), 2.75);
+        println!(
+            "[HOT-PHASE-2 HIGH 943] space={:?} has_gm={} arm={arm2:?} mscale={ms2} bg=({:.4},{:.4},{:.4},a={:.4}) nf={nf2} ba={ba2} absY(p50={:.4},p95={:.4},max={:.4}) relY_max={:.4} gt_sdr={:.2}%",
+            f_high.content_space,
+            f_high.has_gain_map(),
+            bg2.0,
+            bg2.1,
+            bg2.2,
+            bg2.3,
+            p50_2,
+            p95_2,
+            max_2,
+            max_2 / 2.75,
+            gt2
+        );
+        assert_eq!((nf2, ba2), (0, 0));
+        assert!((bg2.0 - 2.75).abs() < 0.01 && (bg2.3 - 1.0).abs() < 0.01);
+        assert!(max_2 > 7.5, "phase 2 HDR max must exceed 7.5, got {max_2}");
+        assert!(
+            gt2 > 14.0,
+            "phase 2 >SDR white ratio must exceed 14%, got {gt2}%"
+        );
+
+        // ---- Phase 3a: Transient paint race on High (942.857) -> Low (211.2)
+        //      while F16ScRgbHdr is still present before re-decode completes ----
+        let raw_arm3t = crate::transform_stage::display_arm(
+            Backend::Hardware,
+            query,
+            AcState::On,
+            f_high.content_space,
+            false,
+            false,
+            false,
+            gpu.face,
+        );
+        let (arm3t, ms3t) = resolve_display_intent_for_hdr(raw_arm3t, gpu.face, low);
+        assert_eq!((arm3t, ms3t), (DisplayArm::WideBlank, 2750));
+        gpu.sync_display_intent(arm3t, None, ms3t);
+        gpu.draw_pass([255, 255, 255], None)
+            .expect("phase 3a transient blank draw_pass must succeed without AcFace failure");
+        let DumpPixels::ScRgbHalves { w, h, halves } =
+            gpu.dump_readback(640, 480).expect("phase 3a readback")
+        else {
+            panic!("expected FP16 readback");
+        };
+        // SAFETY: live test swapchain.
+        let hr3t = unsafe { gpu.swapchain.Present(0, DXGI_PRESENT(0)) };
+        assert!(hr3t.is_ok());
+        assert!(
+            gpu.take_display_failure().is_none(),
+            "transient High->Low paint MUST NOT record an AcFace failure or latch AC off"
+        );
+        let (bg3t, nf3t, ba3t, ..) = measure_fp16(&halves, w, h, None, 2.75);
+        println!(
+            "[HOT-PHASE-3A TRANSIENT 943->211] arm={arm3t:?} mscale={ms3t} bg=({:.4},{:.4},{:.4},a={:.4}) nf={nf3t} ba={ba3t} ac_failure=none",
+            bg3t.0, bg3t.1, bg3t.2, bg3t.3
+        );
+        assert_eq!((nf3t, ba3t), (0, 0));
+        assert!((bg3t.0 - 2.75).abs() < 0.01 && (bg3t.3 - 1.0).abs() < 0.01);
+
+        // ---- Phase 3b: Re-derived Low (peak=211.2) on the SAME GpuStack ----
+        let rederive_down = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: true,
+            current_is_scrgb: true,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: true,
+            preload_is_hdr_or_gm: true,
+            preload_activating: false,
+        });
+        assert!(rederive_down.drop_last_cache && rederive_down.drop_preload);
+        assert_eq!(rederive_down.action, HdrRederiveAction::Refresh);
+
+        let f_low2 = decode_for_cap(low);
+        assert_eq!(f_low2.content_space, ContentSpace::F16P3);
+        assert!(f_low2.has_gain_map());
+        let raw_arm3 = crate::transform_stage::display_arm(
+            Backend::Hardware,
+            query,
+            AcState::On,
+            f_low2.content_space,
+            false,
+            false,
+            false,
+            gpu.face,
+        );
+        let (arm3, ms3) = resolve_display_intent_for_hdr(raw_arm3, gpu.face, low);
+        assert_eq!((arm3, ms3), (DisplayArm::P3ToScRgb, 2750));
+        gpu.sync_display_intent(arm3, None, ms3);
+        let plan3 = make_plan(f_low2.width, f_low2.height);
+        let mut src3 = MasterLevels {
+            master: Some(&f_low2),
+            cache: &mut cache,
+            frame_gen: 3,
+        };
+        gpu.prepare(
+            3,
+            (f_low2.width, f_low2.height),
+            f_low2.content_space,
+            &plan3,
+            Diagnostics::default(),
+            &mut src3,
+        )
+        .expect("phase 3b prepare");
+        gpu.draw_pass(plan3.bg, Some(&plan3))
+            .expect("phase 3b draw_pass");
+        let DumpPixels::ScRgbHalves { w, h, halves } =
+            gpu.dump_readback(640, 480).expect("phase 3b readback")
+        else {
+            panic!("expected FP16 readback");
+        };
+        // SAFETY: live test swapchain.
+        let hr3 = unsafe { gpu.swapchain.Present(0, DXGI_PRESENT(0)) };
+        assert!(hr3.is_ok());
+        assert!(gpu.take_display_failure().is_none());
+        let (bg3, nf3, ba3, p50_3, p95_3, max_3, gt3) =
+            measure_fp16(&halves, w, h, Some(&plan3), 2.75);
+        println!(
+            "[HOT-PHASE-3B LOW 211] space={:?} has_gm={} arm={arm3:?} mscale={ms3} bg=({:.4},{:.4},{:.4},a={:.4}) nf={nf3} ba={ba3} absY(p50={:.4},p95={:.4},max={:.4}) relY_max={:.4} gt_sdr={:.2}%",
+            f_low2.content_space,
+            f_low2.has_gain_map(),
+            bg3.0,
+            bg3.1,
+            bg3.2,
+            bg3.3,
+            p50_3,
+            p95_3,
+            max_3,
+            max_3 / 2.75,
+            gt3
+        );
+        assert_eq!((nf3, ba3), (0, 0));
+        assert!((bg3.0 - 2.75).abs() < 0.01 && (bg3.3 - 1.0).abs() < 0.01);
+        assert!(
+            (max_3 - 2.75).abs() < 0.05,
+            "phase 3b must return cleanly to 2.75 SDR, got {max_3}"
+        );
+        assert_eq!(gt3, 0.0);
+
+        // ---- Phase 4: Re-recovery Low (211.2) -> High (942.857) proves AC not latched ----
+        gpu.sync_display_intent(arm2, None, ms2);
+        let mut src4 = MasterLevels {
+            master: Some(&f_high),
+            cache: &mut cache,
+            frame_gen: 4,
+        };
+        gpu.prepare(
+            4,
+            (f_high.width, f_high.height),
+            f_high.content_space,
+            &plan2,
+            Diagnostics::default(),
+            &mut src4,
+        )
+        .expect("phase 4 prepare");
+        gpu.draw_pass(plan2.bg, Some(&plan2))
+            .expect("phase 4 draw_pass");
+        let DumpPixels::ScRgbHalves { w, h, halves } =
+            gpu.dump_readback(640, 480).expect("phase 4 readback")
+        else {
+            panic!("expected FP16 readback");
+        };
+        // SAFETY: live test swapchain.
+        let hr4 = unsafe { gpu.swapchain.Present(0, DXGI_PRESENT(0)) };
+        assert!(hr4.is_ok());
+        assert!(gpu.take_display_failure().is_none());
+        let (bg4, nf4, ba4, p50_4, p95_4, max_4, gt4) =
+            measure_fp16(&halves, w, h, Some(&plan2), 2.75);
+        println!(
+            "[HOT-PHASE-4 HIGH 943 RECOVERED] arm={arm2:?} mscale={ms2} bg=({:.4},{:.4},{:.4},a={:.4}) nf={nf4} ba={ba4} absY(p50={:.4},p95={:.4},max={:.4}) relY_max={:.4} gt_sdr={:.2}%",
+            bg4.0,
+            bg4.1,
+            bg4.2,
+            bg4.3,
+            p50_4,
+            p95_4,
+            max_4,
+            max_4 / 2.75,
+            gt4
+        );
+        assert_eq!((nf4, ba4), (0, 0));
+        assert!((bg4.0 - 2.75).abs() < 0.01);
+        assert!(max_4 > 7.5 && gt4 > 14.0);
     }
 }
