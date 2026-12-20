@@ -1340,6 +1340,17 @@ fn paint_view(view: HWND, owner: HWND) {
                 let _ = InvalidateRect(Some(view), None, false);
             }
         }
+        DrainAction::RederiveHdrAndRepaint => {
+            rederive_hdr_masters(owner);
+            // SAFETY: invalidates our own child; no borrow is live (this
+            // runs after paint_d2d returned and after rederive_hdr_masters
+            // ended). Coalesces with any repaint issued by rederive_hdr_masters
+            // and guarantees a surviving F16P3/SDR display reconciles onto
+            // Legacy on the next paint.
+            unsafe {
+                let _ = InvalidateRect(Some(view), None, false);
+            }
+        }
         DrainAction::RederiveWide => rederive_wide_masters(owner),
     }
     // The ladder's final tier defers its fatal to HERE: the paint's state
@@ -1498,7 +1509,52 @@ fn latch_renderer_fatal(state: &mut WindowState, create_error: String) {
 /// face (it tracks the DESIRED one through the AC latch), so the
 /// identity is unchanged — the face merely caught up (the AC face's own
 /// `output-surface` breadcrumb comes from `create`).
+/// Which master re-derivation (if any) a stack rebuild/recovery owes after
+/// installing the new stack and refreshing output identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasterRederiveKind {
+    None,
+    Hdr,
+    Wide,
+}
+
+/// Shared pure recovery classifier for `surface_rebuild_if_due`,
+/// `gpu_rebuild_if_due`, and `gpu_runtime_failure`:
+/// - A flip onto WARP invalidates ALL wide and HDR masters (`Wide`, a strict
+///   superset of `Hdr` — never runs both).
+/// - Otherwise, a newly latched AC surface OR changed HDR decode inputs
+///   (`hdr_active` / `headroom_mstops`) invalidates HDR/gain-map masters,
+///   caches, and in-flight preloads while preserving displayed `F16P3` frames
+///   (which still render legally on `Legacy` via `P3ToDisplay`/`P3ToSrgb`).
+fn stack_recovery_rederive_kind(
+    old_kind: RendererKind,
+    new_kind: RendererKind,
+    was_ac_latched: bool,
+    now_ac_latched: bool,
+    old_hdr: crate::display_profile::HdrDisplayCap,
+    new_hdr: crate::display_profile::HdrDisplayCap,
+) -> MasterRederiveKind {
+    if backend_flipped_to_warp(old_kind, new_kind) {
+        MasterRederiveKind::Wide
+    } else if (!was_ac_latched && now_ac_latched) || hdr_decode_inputs_changed(old_hdr, new_hdr) {
+        MasterRederiveKind::Hdr
+    } else {
+        MasterRederiveKind::None
+    }
+}
+
+/// Dispatch the post-borrow master re-derivation chosen by
+/// [`stack_recovery_rederive_kind`].
+fn apply_master_rederive(owner: HWND, kind: MasterRederiveKind) {
+    match kind {
+        MasterRederiveKind::None => {}
+        MasterRederiveKind::Hdr => rederive_hdr_masters(owner),
+        MasterRederiveKind::Wide => rederive_wide_masters(owner),
+    }
+}
+
 fn surface_rebuild_if_due(view: HWND, owner: HWND) {
+    let mut rederive = MasterRederiveKind::None;
     // SAFETY: the borrow spans the gate checks and the (non-pumping) COM
     // creation; nothing here dispatches messages, so no second state_of
     // borrow can alias this one.
@@ -1514,9 +1570,19 @@ fn surface_rebuild_if_due(view: HWND, owner: HWND) {
         if current_face == desired_face {
             return;
         }
+        if crate::gpu::hdr_diag_level() >= 1 {
+            eprintln!(
+                "riviv-diag: surface_rebuild old={current_face:?} desired={desired_face:?} content={:?} ac_latched={}",
+                current_content_class(state),
+                state.ac_surface_latched,
+            );
+        }
         let kind = rebuild_kind(renderer_request(state), state.gpu_kind);
+        let old_kind = state.gpu_kind;
+        let old_hdr = state.display_query.hdr;
         let old = state.gpu.take();
         drop(old); // the replaced stack's teardown is deterministic (Drop)
+        let was_ac_latched = state.ac_surface_latched;
         // A None here means the fatal is already latched (the tail fires
         // it); the session keeps no stack on this path either way.
         if let Some((stack, effective)) = create_stack_with_face(view, kind, desired_face, state) {
@@ -1529,8 +1595,17 @@ fn surface_rebuild_if_due(view: HWND, owner: HWND) {
             // change, and the gate below mints it (silent when the
             // chain survived the swap, the only normal case).
             reidentify_output_on_transition(state);
+            rederive = stack_recovery_rederive_kind(
+                old_kind,
+                effective,
+                was_ac_latched,
+                state.ac_surface_latched,
+                old_hdr,
+                state.display_query.hdr,
+            );
         }
     }
+    apply_master_rederive(owner, rederive);
 }
 
 /// Rebuild the D2D stack when a paint finds none (#80 design §5, widened
@@ -1544,10 +1619,10 @@ fn surface_rebuild_if_due(view: HWND, owner: HWND) {
 /// fatal like every other unrecoverable verdict. #156: the build lands
 /// on the DESIRED face (through the shared AC-fallback helper).
 fn gpu_rebuild_if_due(view: HWND, owner: HWND) {
-    // #155: whether this rebuild flipped the session onto WARP — the
-    // wide-gamut invalidation reads it after the borrow ends (the
-    // re-derivation must not run across the state borrow below).
-    let mut flipped_to_warp = false;
+    // #155/#241: the post-borrow master invalidation kind (runs after the
+    // state borrow ends — it may clear displays, drop sessions, and issue
+    // fresh open requests).
+    let mut rederive = MasterRederiveKind::None;
     // SAFETY: the borrow spans the gate check and the (non-pumping) COM
     // creation; nothing here dispatches messages, so no second state_of
     // borrow can alias this one.
@@ -1557,6 +1632,8 @@ fn gpu_rebuild_if_due(view: HWND, owner: HWND) {
         }
         let kind = rebuild_kind(renderer_request(state), state.gpu_kind);
         let face = desired_output_face(state);
+        let old_hdr = state.display_query.hdr;
+        let was_ac_latched = state.ac_surface_latched;
         // A None here means the deferred fatal is latched; the tail fires
         // it before the next paint.
         if let Some((stack, effective)) = create_stack_with_face(view, kind, face, state) {
@@ -1564,16 +1641,17 @@ fn gpu_rebuild_if_due(view: HWND, owner: HWND) {
             state.gpu = Some(stack);
             state.gpu_kind = effective;
             establish_output_identity(state);
-            // #155 (D5): a flip onto WARP invalidates every
-            // F16P3 master — P3 halves have no mapping there.
-            flipped_to_warp = backend_flipped_to_warp(old_kind, effective);
+            rederive = stack_recovery_rederive_kind(
+                old_kind,
+                effective,
+                was_ac_latched,
+                state.ac_surface_latched,
+                old_hdr,
+                state.display_query.hdr,
+            );
         }
     }
-    // #155: the flip's invalidation runs OUTSIDE the borrow — it may
-    // clear displays, drop sessions and issue fresh open requests.
-    if flipped_to_warp {
-        rederive_wide_masters(owner);
-    }
+    apply_master_rederive(owner, rederive);
 }
 
 /// Whether a backend transition flipped the session ONTO WARP (#155,
@@ -1610,15 +1688,19 @@ fn renderer_request(state: &WindowState) -> RendererKind {
 /// the CONTENT edges go through the gated
 /// [`reidentify_output_on_transition`] instead.
 fn establish_output_identity(state: &mut WindowState) {
-    state.display_query = crate::display_profile::query(state.viewport);
     // #132: the judge's monitor baseline for the WM_MOVE arm — recorded
     // at the same decision point so a window that never moved still has
     // the right `Some` when its first real crossing happens (a
     // record-on-first-move would swallow exactly that crossing).
     // SAFETY: read-only monitor query on the live viewport we own;
     // MONITOR_DEFAULTTONEAREST cannot answer a null monitor.
-    state.display_monitor =
-        Some(unsafe { MonitorFromWindow(state.viewport, MONITOR_DEFAULTTONEAREST) });
+    let monitor = unsafe { MonitorFromWindow(state.viewport, MONITOR_DEFAULTTONEAREST) };
+    let dxgi = state
+        .gpu
+        .as_ref()
+        .and_then(|gpu| gpu.query_monitor_hdr_output(monitor));
+    state.display_query = crate::display_profile::query_with_dxgi(state.viewport, dxgi);
+    state.display_monitor = Some(monitor);
     identify_output(state);
 }
 
@@ -1632,12 +1714,13 @@ fn identify_output(state: &mut WindowState) {
     let latched = state.stage_latched;
     // #156: the stage word is content-aware. The narrow rows keep the
     // pre-#156 chain VERBATIM (their word set {none, cpu, gpu_effect,
-    // dwm_acm} is byte-pinned by test); the wide rows walk the same
+    // dwm_acm} is byte-pinned by test); the wide/HDR rows walk the same
     // display_arm chain the draw consumes — the DESIRED face answer
     // (establish time may precede the face reconciliation, so the live
     // stack face is NOT the input here) with the wide latch's transient
     // shown as its own word.
-    let stage_word = match current_content_class(state) {
+    let content = current_content_class(state);
+    let stage_word = match content {
         crate::transform_stage::ContentSpace::Srgb
         | crate::transform_stage::ContentSpace::F16Srgb => {
             stage_label(crate::transform_stage::effective_stage(
@@ -1646,6 +1729,7 @@ fn identify_output(state: &mut WindowState) {
             ))
         }
         crate::transform_stage::ContentSpace::F16P3 => wide_stage_word(state),
+        crate::transform_stage::ContentSpace::F16ScRgbHdr => hdr_stage_word(state),
     };
     let ac = state.display_query.ac;
     let profile = state
@@ -1662,6 +1746,41 @@ fn identify_output(state: &mut WindowState) {
         backend_label(backend),
         ac_label(ac)
     );
+    if content == crate::transform_stage::ContentSpace::F16ScRgbHdr {
+        let hdr = state.display_query.hdr;
+        eprintln!(
+            "riviv: hdr-output active={} headroom={:.3}stops peak={}nit sdr_white={}nit white_scale={:.3}x",
+            hdr.hdr_active,
+            hdr.headroom_stops(),
+            hdr.peak_nits,
+            hdr.sdr_white_nits,
+            hdr.sdr_white_scale(),
+        );
+    }
+}
+
+/// The HDR row's identify-time stage word (#241, ADR 0011): mirrors
+/// [`wide_stage_word`] for `ContentSpace::F16ScRgbHdr`.
+fn hdr_stage_word(state: &WindowState) -> &'static str {
+    let backend = crate::transform_stage::Backend::from_effective(state.gpu_kind);
+    let desired_face = crate::transform_stage::clamped_surface(
+        backend,
+        state.display_query.query,
+        state.display_query.ac,
+        crate::transform_stage::ContentSpace::F16ScRgbHdr,
+        state.ac_surface_latched,
+    );
+    let arm = crate::transform_stage::display_arm(
+        backend,
+        state.display_query.query,
+        state.display_query.ac,
+        crate::transform_stage::ContentSpace::F16ScRgbHdr,
+        state.stage_latched,
+        state.ac_surface_latched,
+        state.wide_effect_latched,
+        desired_face,
+    );
+    arm_word(arm)
 }
 
 /// The wide rows' identify-time stage word (#156): the SAME
@@ -1705,6 +1824,7 @@ fn arm_word(arm: crate::transform_stage::DisplayArm) -> &'static str {
         crate::transform_stage::DisplayArm::P3ToSrgb => "p3_to_srgb",
         crate::transform_stage::DisplayArm::P3ToDisplay => "p3_to_display",
         crate::transform_stage::DisplayArm::P3ToScRgb => "p3_to_scrgb",
+        crate::transform_stage::DisplayArm::ScRgbDirect => "hdr_scrgb",
         crate::transform_stage::DisplayArm::WideBlank => "wide_blank",
     }
 }
@@ -1745,13 +1865,21 @@ fn current_content_class(state: &WindowState) -> crate::transform_stage::Content
 /// change and must surface as a fingerprint transition. A stackless
 /// (dying) session reads as the empty chain.
 fn current_output_fingerprint(state: &WindowState) -> crate::transform_stage::OutputFingerprint {
-    crate::transform_stage::fingerprint_for(
+    let content = current_content_class(state);
+    let hdr_white_mscale = match content {
+        crate::transform_stage::ContentSpace::F16ScRgbHdr => {
+            state.display_query.hdr.effective_white_mscale()
+        }
+        crate::transform_stage::ContentSpace::F16P3 => state.display_query.hdr.hdr_white_mscale(),
+        _ => 0,
+    };
+    crate::transform_stage::fingerprint_for_with_hdr_white(
         crate::transform_stage::Backend::from_effective(state.gpu_kind),
         state.display_query.query,
         state.stage_latched,
         state.display_query.bytes.as_deref(),
         state.display_query.ac,
-        current_content_class(state),
+        content,
         state.ac_surface_latched,
         state
             .gpu
@@ -1759,6 +1887,7 @@ fn current_output_fingerprint(state: &WindowState) -> crate::transform_stage::Ou
             .map_or_else(crate::transform_stage::EffectChain::default, |gpu| {
                 gpu.effect_chain()
             }),
+        hdr_white_mscale,
     )
 }
 
@@ -1814,11 +1943,71 @@ fn reidentify_output_on_transition(state: &mut WindowState) {
 /// consumers — the paint (gpu.rs) and the dump (below). The face input
 /// reads the LIVE stack (`gpu.face`), so the arm always names a pass
 /// the stack can physically run.
+/// Pure HDR-state reconciliation for `display_intent`:
+/// - `ScRgbDirect` requires a valid positive-headroom white scale
+///   (`effective_white_mscale() > 0`). If headroom just dropped to 0 (e.g.
+///   laptop peak `942.857 -> 211.2 <= 220`) while a transient `F16ScRgbHdr`
+///   frame is still awaiting re-derivation, fold to `WideBlank` instead of
+///   handing `(ScRgbDirect, 0)` to `GpuStack::build_effect_graph` — otherwise
+///   a transient build refusal would permanently trip `ac_surface_latched` and
+///   prevent recovery on `211.2 -> 942.857`.
+/// - `P3ToScRgb` and `AcScRgb` `WideBlank` use `hdr_white_mscale()` so SDR/WCG
+///   images and letterbox borders stay at OS SDR white (e.g. 2.75 at 220 nit)
+///   even when `headroom == 0`, while staying `0` (1.0x) on ACM-SDR.
+pub(crate) fn resolve_display_intent_for_hdr(
+    arm: crate::transform_stage::DisplayArm,
+    face: crate::transform_stage::OutputSurface,
+    hdr: crate::display_profile::HdrDisplayCap,
+) -> (crate::transform_stage::DisplayArm, u16) {
+    match arm {
+        crate::transform_stage::DisplayArm::ScRgbDirect => {
+            let eff = hdr.effective_white_mscale();
+            if eff > 0 {
+                (crate::transform_stage::DisplayArm::ScRgbDirect, eff)
+            } else {
+                let blank_mscale = if face == crate::transform_stage::OutputSurface::AcScRgb {
+                    hdr.hdr_white_mscale()
+                } else {
+                    0
+                };
+                (crate::transform_stage::DisplayArm::WideBlank, blank_mscale)
+            }
+        }
+        crate::transform_stage::DisplayArm::P3ToScRgb => (
+            crate::transform_stage::DisplayArm::P3ToScRgb,
+            hdr.hdr_white_mscale(),
+        ),
+        crate::transform_stage::DisplayArm::WideBlank
+            if face == crate::transform_stage::OutputSurface::AcScRgb =>
+        {
+            (
+                crate::transform_stage::DisplayArm::WideBlank,
+                hdr.hdr_white_mscale(),
+            )
+        }
+        other => (other, 0),
+    }
+}
+
+/// Whether an `HdrDisplayCap` change affects what the decode worker produces
+/// (`DecodeEnv.hdr_headroom_stops`) and therefore requires re-deriving cached
+/// or displayed HDR/gain-map frames. Pure jitter in `peak_nits` below
+/// `sdr_white_nits` (`headroom_mstops: 0 -> 0`) or pure white-slider moves at
+/// zero headroom only update GPU white scaling via repaint without wasting a
+/// full re-decode.
+pub(crate) fn hdr_decode_inputs_changed(
+    old: crate::display_profile::HdrDisplayCap,
+    fresh: crate::display_profile::HdrDisplayCap,
+) -> bool {
+    old.hdr_active != fresh.hdr_active || old.headroom_mstops != fresh.headroom_mstops
+}
+
 pub(crate) fn display_intent(
     state: &WindowState,
 ) -> (
     crate::transform_stage::DisplayArm,
     Option<std::path::PathBuf>,
+    u16,
 ) {
     let backend = crate::transform_stage::Backend::from_effective(state.gpu_kind);
     let face = state
@@ -1826,7 +2015,7 @@ pub(crate) fn display_intent(
         .as_ref()
         .map(|gpu| gpu.face)
         .unwrap_or(crate::transform_stage::OutputSurface::Legacy);
-    let arm = crate::transform_stage::display_arm(
+    let raw_arm = crate::transform_stage::display_arm(
         backend,
         state.display_query.query,
         state.display_query.ac,
@@ -1836,6 +2025,8 @@ pub(crate) fn display_intent(
         state.wide_effect_latched,
         face,
     );
+    let (arm, hdr_white_mscale) =
+        resolve_display_intent_for_hdr(raw_arm, face, state.display_query.hdr);
     let profile = if matches!(
         arm,
         crate::transform_stage::DisplayArm::SrgbToDisplay
@@ -1845,7 +2036,7 @@ pub(crate) fn display_intent(
     } else {
         None
     };
-    (arm, profile)
+    (arm, profile, hdr_white_mscale)
 }
 
 /// The stderr breadcrumb's stage word (the ticket's vocabulary:
@@ -1860,6 +2051,7 @@ fn stage_label(stage: crate::transform_stage::TransformStage) -> &'static str {
         crate::transform_stage::TransformStage::GpuEffectP3ToSrgb => "p3_to_srgb",
         crate::transform_stage::TransformStage::GpuEffectP3ToDisplay => "p3_to_display",
         crate::transform_stage::TransformStage::GpuEffectP3ToScRgb => "p3_to_scrgb",
+        crate::transform_stage::TransformStage::HdrScRgbDirect => "hdr_scrgb",
         crate::transform_stage::TransformStage::DwmAcm => "dwm_acm",
     }
 }
@@ -1915,24 +2107,38 @@ const DISPLAY_REFRESH_INTERVAL_MS: u32 = 2000;
 /// instantly, so THIS poll is the reliable channel; the WM_DISPLAYCHANGE
 /// arm is the free early kick for the topology changes it does document.
 fn display_freshness(owner: HWND) {
+    let mut hdr_changed = false;
     // SAFETY: the borrow spans the guard read, the fresh-input probe, and
     // the establishment tail; nothing here pumps (repaint only queues).
-    let Some(state) = (unsafe { state_of(owner) }) else {
-        return;
-    };
-    if state.gpu.is_none() {
-        return; // no output decision to refresh yet (stack-creation
-        // establishment queries fresh anyway)
+    if let Some(state) = unsafe { state_of(owner) } {
+        if state.gpu.is_none() {
+            return; // no output decision to refresh yet (stack-creation
+            // establishment queries fresh anyway)
+        }
+        // SAFETY: read-only monitor query on the live viewport we own.
+        let monitor = unsafe { MonitorFromWindow(state.viewport, MONITOR_DEFAULTTONEAREST) };
+        let dxgi = state
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.query_monitor_hdr_output(monitor));
+        let fresh =
+            crate::display_profile::current_freshness_inputs_with_dxgi(state.viewport, dxgi);
+        let old_hdr = state.display_query.hdr;
+        if crate::display_profile::freshness_changed_with_hdr(
+            state.display_query.name.as_deref(),
+            fresh.name.as_deref(),
+            state.display_query.ac,
+            fresh.ac,
+            old_hdr,
+            fresh.hdr,
+        ) {
+            establish_output_identity(state);
+            hdr_changed = hdr_decode_inputs_changed(old_hdr, state.display_query.hdr);
+            repaint(owner);
+        }
     }
-    let fresh = crate::display_profile::current_freshness_inputs(state.viewport);
-    if crate::display_profile::freshness_changed(
-        state.display_query.name.as_deref(),
-        fresh.name.as_deref(),
-        state.display_query.ac,
-        fresh.ac,
-    ) {
-        establish_output_identity(state);
-        repaint(owner);
+    if hdr_changed {
+        rederive_hdr_masters(owner);
     }
 }
 
@@ -1967,24 +2173,29 @@ fn display_monitor_check(owner: HWND) {
     if unsafe { IsIconic(owner) }.as_bool() {
         return;
     }
+    let mut hdr_changed = false;
     // SAFETY: the borrow spans the guard read, the monitor query, and
     // the establishment tail; nothing here pumps (repaint only queues).
-    let Some(state) = (unsafe { state_of(owner) }) else {
-        return;
-    };
-    if state.gpu.is_none() {
-        return; // the startup establishment is still ahead of us
+    if let Some(state) = unsafe { state_of(owner) } {
+        if state.gpu.is_none() {
+            return; // the startup establishment is still ahead of us
+        }
+        let view = state.viewport;
+        // SAFETY: read-only monitor query on a live window we own;
+        // MONITOR_DEFAULTTONEAREST makes the null-monitor case impossible.
+        let monitor = unsafe { MonitorFromWindow(view, MONITOR_DEFAULTTONEAREST) };
+        if monitor_relevant_change(state.display_monitor, monitor) {
+            let old_hdr = state.display_query.hdr;
+            state.display_monitor = Some(monitor);
+            establish_output_identity(state);
+            hdr_changed = hdr_decode_inputs_changed(old_hdr, state.display_query.hdr);
+            repaint(owner);
+        } else {
+            state.display_monitor = Some(monitor);
+        }
     }
-    let view = state.viewport;
-    // SAFETY: read-only monitor query on a live window we own;
-    // MONITOR_DEFAULTTONEAREST makes the null-monitor case impossible.
-    let monitor = unsafe { MonitorFromWindow(view, MONITOR_DEFAULTTONEAREST) };
-    if monitor_relevant_change(state.display_monitor, monitor) {
-        state.display_monitor = Some(monitor);
-        establish_output_identity(state);
-        repaint(owner);
-    } else {
-        state.display_monitor = Some(monitor);
+    if hdr_changed {
+        rederive_hdr_masters(owner);
     }
 }
 
@@ -2002,10 +2213,24 @@ fn display_monitor_check(owner: HWND) {
 ///   flips plus the wide masters RE-DERIVE to sRGB (the D6 ladder's
 ///   terminal quality floor) — the re-derivation runs OUTSIDE the state
 ///   borrow (the flipped_to_warp precedent), hence the action enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainAction {
     None,
     Repaint,
+    RederiveHdrAndRepaint,
     RederiveWide,
+}
+
+/// Pure drain action for `DisplayFailureClass::AcFace`: on the first latch,
+/// unconditionally invalidate HDR caches/preloads/masters (even when an
+/// ordinary `F16P3` or SDR image is currently on screen) AND repaint so a
+/// surviving `F16P3` display reconciles its stack onto `Legacy`.
+fn ac_face_failure_drain_action(was_ac_latched: bool) -> DrainAction {
+    if was_ac_latched {
+        DrainAction::None
+    } else {
+        DrainAction::RederiveHdrAndRepaint
+    }
 }
 
 fn drain_display_failure(owner: HWND) -> DrainAction {
@@ -2046,17 +2271,13 @@ fn drain_display_failure(owner: HWND) -> DrainAction {
             DrainAction::Repaint
         }
         crate::gpu::DisplayFailureClass::AcFace => {
-            if !state.ac_surface_latched {
+            let action = ac_face_failure_drain_action(state.ac_surface_latched);
+            if action != DrainAction::None {
                 state.ac_surface_latched = true;
                 eprintln!("riviv: ac surface latched ({detail}) - ac arm off for the session");
                 identify_output(state);
-                // The repaint drives the face reconciliation: the next
-                // paint rebuilds the legacy stack (the arm folded there).
-                return DrainAction::Repaint;
             }
-            // Already latched: silent (a second AC verdict would only
-            // repeat; the face reconciliation owns the recovery).
-            DrainAction::None
+            action
         }
         crate::gpu::DisplayFailureClass::WideLegacy => {
             state.wide_effect_failures += 1;
@@ -2118,9 +2339,9 @@ fn gpu_runtime_failure(owner: HWND) {
     let mut rebuilt_view: Option<HWND> = None;
     let mut degraded_view: Option<HWND> = None;
     let mut fatal_view: Option<HWND> = None;
-    // #155: whether the ladder ESCALATED the session onto WARP — the
-    // wide-gamut invalidation reads it after the borrow ends.
-    let mut flipped_to_warp = false;
+    // #155/#241: post-borrow master invalidation kind (WARP escalation,
+    // AC-surface latch on recovery, or changed HDR decode inputs).
+    let mut rederive = MasterRederiveKind::None;
     // SAFETY: the borrow spans the ladder decision and the (non-pumping)
     // COM rebuild; nothing dispatches messages.
     if let Some(state) = unsafe { state_of(owner) } {
@@ -2169,6 +2390,8 @@ fn gpu_runtime_failure(owner: HWND) {
             state.gpu = None;
             let view = state.viewport;
             let old_kind = state.gpu_kind;
+            let old_hdr = state.display_query.hdr;
+            let was_ac_latched = state.ac_surface_latched;
             let face = desired_output_face(state);
             match create_stack_with_face(view, kind, face, state) {
                 Some((stack, effective)) => {
@@ -2185,11 +2408,17 @@ fn gpu_runtime_failure(owner: HWND) {
                     // chain; the helper guarantees it).
                     state.gpu = Some(stack);
                     establish_output_identity(state);
-                    // #155 (D5): an escalation flip onto WARP invalidates
-                    // every F16P3 master — same re-derivation the rebuild
-                    // gate runs (the Fatal arm below is terminal, nothing
-                    // to protect there).
-                    flipped_to_warp = backend_flipped_to_warp(old_kind, state.gpu_kind);
+                    // #155/#241: classify whether recovery flipped onto WARP,
+                    // newly latched AC off, or observed changed HDR decode
+                    // inputs (same pure rule as gpu_rebuild_if_due).
+                    rederive = stack_recovery_rederive_kind(
+                        old_kind,
+                        state.gpu_kind,
+                        was_ac_latched,
+                        state.ac_surface_latched,
+                        old_hdr,
+                        state.display_query.hdr,
+                    );
                     // The failing paint already validated its region without
                     // drawing — a static image has no timer or hover to
                     // repaint it, so the recovered frame would hang blank
@@ -2219,11 +2448,9 @@ fn gpu_runtime_failure(owner: HWND) {
             let _ = InvalidateRect(Some(view), None, false);
         }
     }
-    // #155: the escalation flip's invalidation runs OUTSIDE the borrow —
-    // it may clear displays, drop sessions and issue fresh open requests.
-    if flipped_to_warp {
-        rederive_wide_masters(owner);
-    }
+    // #155/#241: the recovery invalidation runs OUTSIDE the borrow — it may
+    // clear displays, drop sessions and issue fresh open requests.
+    apply_master_rederive(owner, rederive);
 }
 
 /// The viewport child's WM_SIZE hook (#80 design §6): resize the
@@ -2432,12 +2659,12 @@ fn dump_via_gpu(hwnd: HWND, view: HWND) -> Result<crate::gpu::DumpPixels, String
     // capture the same pass shape the screen shows, or the output
     // identity would label pixels that never existed. #156: the intent
     // is the executed arm (face-clamped), not a bool.
-    let (display_arm, display_profile) = display_intent(state);
+    let (display_arm, display_profile, hdr_white_mscale) = display_intent(state);
     let levels = &mut state.levels;
     let Some(gpu) = state.gpu.as_mut() else {
         return Err("no gpu stack".into());
     };
-    gpu.sync_display_intent(display_arm, display_profile.as_deref());
+    gpu.sync_display_intent(display_arm, display_profile.as_deref(), hdr_white_mscale);
     match prepared {
         Some((plan, frame_gen, wide, high, space, master)) => {
             let mut src = crate::gpu::MasterLevels {
@@ -3590,130 +3817,308 @@ fn stop_animation_timer(hwnd: HWND) {
     update_ontop(hwnd);
 }
 
-/// The backend-migration invalidation (#155, ADR 0004 D5): the session
-/// just flipped ONTO WARP, and P3-encoded halves have no mapping there —
-/// an F16P3 master displayed on WARP would be FAKE COLOR (the D6
-/// philosophy's forbidden outcome), so no wide master may survive the
-/// flip. Three strata, each handled by what CAN be re-derived:
-/// - the last-image cache and the parked preload hold re-derivable
-///   files — dropped wholesale (a later navigation simply re-decodes
-///   through the now-WARP env into narrow masters);
-/// - a WIDE image ON DISPLAY with a backing file re-derives through the
-///   existing reload channel (F5 semantics: clear + re-open — the new
-///   request's env snapshot is WARP, so the decode lands narrow);
-/// - a WIDE virtual display (stdin:/clipboard:) has no backing file —
-///   the stream is consumed and cannot be re-decoded, so the display is
-///   cleared and the in-flight (pre-flip-env) session killed;
-/// - a NARROW display with a load in flight re-opens it: that load's env
-///   predates the flip and could still land wide masters (a virtual
-///   stream cannot be re-opened, so its load is superseded instead).
-fn rederive_wide_masters(owner: HWND) {
-    enum Rederive {
+/// Pure input snapshot for [`plan_wide_rederive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WideRederiveInput {
+    current_is_wide: bool,
+    has_nav_current: bool,
+    has_session: bool,
+    last_cache_is_wide: bool,
+    preload_loading: bool,
+    preload_is_wide: bool,
+    preload_activating: bool,
+}
+
+/// Shared pure planner backing both [`plan_wide_rederive`] and
+/// [`plan_hdr_rederive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MasterRederiveCoreInput {
+    current_needs_rederive: bool,
+    current_virtual_must_clear: bool,
+    in_flight_virtual_must_supersede: bool,
+    has_nav_current: bool,
+    has_session: bool,
+    last_cache_stale: bool,
+    preload_loading: bool,
+    preload_stale: bool,
+    preload_activating: bool,
+}
+
+fn plan_master_rederive_core(input: MasterRederiveCoreInput) -> HdrRederivePlan {
+    let drop_last_cache = input.last_cache_stale;
+    let drop_preload = input.preload_loading || input.preload_stale;
+    let action = if input.current_needs_rederive {
+        if input.has_nav_current {
+            HdrRederiveAction::Refresh
+        } else if input.current_virtual_must_clear {
+            HdrRederiveAction::ClearVirtual
+        } else {
+            HdrRederiveAction::None
+        }
+    } else if drop_preload && input.preload_activating && input.has_nav_current {
+        HdrRederiveAction::ReopenCurrent
+    } else if input.has_session {
+        if input.has_nav_current {
+            HdrRederiveAction::ReopenCurrent
+        } else if input.in_flight_virtual_must_supersede {
+            HdrRederiveAction::SupersedeVirtual
+        } else {
+            HdrRederiveAction::None
+        }
+    } else {
+        HdrRederiveAction::None
+    };
+    HdrRederivePlan {
+        drop_last_cache,
+        drop_preload,
+        action,
+    }
+}
+
+/// Pure decision for wide/HDR master invalidation on WARP flip or
+/// `wide_effect_latched`: drops stale wide/HDR caches AND any in-flight
+/// (`Loading`) preload (re-opening `nav_current` if `activate_on_load` was
+/// armed), refreshes or clears wide/HDR displays, and leaves ordinary narrow
+/// SDR displays untouched.
+fn plan_wide_rederive(input: WideRederiveInput) -> HdrRederivePlan {
+    plan_master_rederive_core(MasterRederiveCoreInput {
+        current_needs_rederive: input.current_is_wide,
+        current_virtual_must_clear: true,
+        in_flight_virtual_must_supersede: true,
+        has_nav_current: input.has_nav_current,
+        has_session: input.has_session,
+        last_cache_stale: input.last_cache_is_wide,
+        preload_loading: input.preload_loading,
+        preload_stale: input.preload_is_wide,
+        preload_activating: input.preload_activating,
+    })
+}
+
+/// Execute a [`HdrRederivePlan`] against `WindowState` inside one non-pumping
+/// borrow and run the Win32 UI tail outside it (shared by
+/// `rederive_wide_masters` and `rederive_hdr_masters`).
+fn execute_master_rederive(
+    owner: HWND,
+    plan_fn: impl FnOnce(&WindowState) -> HdrRederivePlan,
+    clear_msg: &str,
+    supersede_msg: &str,
+) {
+    enum ExecAction {
         Refresh,
         Reopen(crate::playlist::PlaylistEntry),
-        /// The virtual display's dead end: cleared inside the borrow,
-        /// its Win32 tail (timer kill, status/cursor/repaint) runs
-        /// outside it.
-        Clear {
-            stop_timer: bool,
-        },
-        /// An in-flight VIRTUAL load killed inside the borrow (the
-        /// narrow display stands; only the supersede breadcrumb runs
-        /// outside it).
+        Clear { stop_timer: bool },
         SupersedeVirtual,
     }
-    let mut action: Option<Rederive> = None;
-    // SAFETY: the borrow spans the cache drops and the display clear —
-    // nothing here dispatches messages or re-enters state_of (the
-    // UI-facing tails run after the borrow ends).
+    let mut action: Option<ExecAction> = None;
+    let mut dropped_preload = false;
+    // SAFETY: the borrow spans only cache/preload drops and state checks;
+    // nothing pumps or re-enters state_of (the Win32 tails run after).
     if let Some(state) = unsafe { state_of(owner) } {
-        // The parked strata: a wide master anywhere in them dies (the
-        // entries stay in the playlist — navigation re-decodes).
-        let last_cache_wide = state.last_cache.as_ref().is_some_and(|cache| {
-            cache.image.surface().master().content_space
-                == crate::transform_stage::ContentSpace::F16P3
-        });
-        if last_cache_wide {
+        let plan = plan_fn(state);
+        if plan.drop_last_cache {
             state.last_cache = None;
         }
-        let preload_wide = state.preload.as_ref().is_some_and(|slot| {
-            slot.image.as_ref().is_some_and(|image| {
-                image.surface().content_space == crate::transform_stage::ContentSpace::F16P3
-            })
-        });
-        if preload_wide {
-            state.preload = None;
+        if plan.drop_preload {
+            dropped_preload = state.preload.take().is_some();
         }
-        let wide_on_display =
-            current_content_class(state) == crate::transform_stage::ContentSpace::F16P3;
-        let loading = state.session.is_some();
-        if wide_on_display {
-            if state.nav_current.is_some() {
-                // A real file is behind the display: the F5 channel
-                // re-derives it (and any in-flight load with it — the
-                // refresh's re-request snapshots the NEW backend).
-                action = Some(Rederive::Refresh);
-            } else {
-                // Virtual display (stdin:/clipboard:): the stream is
-                // consumed — nothing to re-decode from. Kill the
-                // in-flight load (its env predates the flip) and blank
-                // through the shared `_viv_clear` body.
+        match plan.action {
+            HdrRederiveAction::None => {}
+            HdrRederiveAction::Refresh => {
+                action = Some(ExecAction::Refresh);
+            }
+            HdrRederiveAction::ReopenCurrent => {
+                if let Some(entry) = state.nav_current.clone() {
+                    state.session = None;
+                    action = Some(ExecAction::Reopen(entry));
+                }
+            }
+            HdrRederiveAction::ClearVirtual => {
                 state.session = None;
                 let stop_timer = clear_display_state(owner, state);
-                action = Some(Rederive::Clear { stop_timer });
+                action = Some(ExecAction::Clear { stop_timer });
             }
-        } else if loading {
-            // The display itself is narrow (stays valid), but the
-            // in-flight load's env is the PRE-flip snapshot — it could
-            // still land wide masters. With a nav entry the file
-            // re-requests under the NEW backend; a virtual stream
-            // (stdin:/clipboard:) cannot be re-requested (the pipe is
-            // consumed once), and letting a wide stdin: decode FINISH
-            // would put F16P3 masters on a session with no wide draw
-            // arm — fake color, D6's one forbidden outcome — so the
-            // load dies instead (its Drop sets the terminate flag; the
-            // late replies land inert). clipboard: payloads are always
-            // narrow, so only a wide stdin: load is ever collateral,
-            // on a once-per-session catastrophic path.
-            match state.nav_current.clone() {
-                Some(entry) => {
-                    state.session = None;
-                    action = Some(Rederive::Reopen(entry));
-                }
-                None => {
-                    state.session = None;
-                    action = Some(Rederive::SupersedeVirtual);
-                }
+            HdrRederiveAction::SupersedeVirtual => {
+                state.session = None;
+                action = Some(ExecAction::SupersedeVirtual);
             }
         }
     }
     match action {
-        Some(Rederive::Refresh) => refresh_current(owner),
-        Some(Rederive::Reopen(entry)) => {
-            // The navigation flow's own re-open shape (a navigation onto
-            // the entry, not a fresh direct entry).
+        Some(ExecAction::Refresh) => refresh_current(owner),
+        Some(ExecAction::Reopen(entry)) => {
             request_open(owner, &entry.path, OpenOrigin::Nav(&entry));
         }
-        Some(Rederive::Clear { stop_timer }) => {
-            eprintln!(
-                "riviv: backend migrated to WARP — wide-gamut master invalidated; no backing file to re-derive, display cleared"
-            );
+        Some(ExecAction::Clear { stop_timer }) => {
+            eprintln!("{clear_msg}");
             if stop_timer {
                 stop_animation_timer(owner);
             }
             refresh_status(owner);
-            // A blanked display can never hide the cursor — same
-            // reconciliation refresh_current runs after its clear.
             update_cursor(owner);
             repaint(owner);
         }
-        Some(Rederive::SupersedeVirtual) => {
-            eprintln!(
-                "riviv: backend migrated to WARP — in-flight virtual load superseded (its color decisions predate the flip)"
-            );
+        Some(ExecAction::SupersedeVirtual) => {
+            eprintln!("{supersede_msg}");
+            if dropped_preload {
+                refresh_status(owner);
+            }
         }
-        None => {}
+        None => {
+            if dropped_preload {
+                refresh_status(owner);
+            }
+        }
     }
+}
+
+/// The backend-migration invalidation (#155, ADR 0004 D5): the session
+/// just flipped ONTO WARP (or `wide_effect_latched` flipped on), and
+/// wide/HDR halves have no mapping there — no wide/HDR master may survive
+/// the flip. Drops wide/HDR `last_cache` and `preload` (including unarrived
+/// `Loading` preloads, re-opening `nav_current` if `activate_on_load` was
+/// armed), refreshes/clears wide/HDR displays, and re-opens/supersedes
+/// in-flight foreground loads while preserving narrow displays.
+fn rederive_wide_masters(owner: HWND) {
+    execute_master_rederive(
+        owner,
+        |state| {
+            let is_wide = |space: crate::transform_stage::ContentSpace| {
+                matches!(
+                    space,
+                    crate::transform_stage::ContentSpace::F16P3
+                        | crate::transform_stage::ContentSpace::F16ScRgbHdr
+                )
+            };
+            plan_wide_rederive(WideRederiveInput {
+                current_is_wide: is_wide(current_content_class(state)),
+                has_nav_current: state.nav_current.is_some(),
+                has_session: state.session.is_some(),
+                last_cache_is_wide: state
+                    .last_cache
+                    .as_ref()
+                    .is_some_and(|c| is_wide(c.image.surface().master().content_space)),
+                preload_loading: state
+                    .preload
+                    .as_ref()
+                    .is_some_and(|s| s.state == PreloadState::Loading),
+                preload_is_wide: state.preload.as_ref().is_some_and(|slot| {
+                    slot.image
+                        .as_ref()
+                        .is_some_and(|i| is_wide(i.surface().content_space))
+                }),
+                preload_activating: state.preload.as_ref().is_some_and(|s| s.activate_on_load),
+            })
+        },
+        "riviv: backend migrated to WARP — wide-gamut master invalidated; no backing file to re-derive, display cleared",
+        "riviv: backend migrated to WARP — in-flight virtual load superseded (its color decisions predate the flip)",
+    );
+}
+
+/// Pure input snapshot for [`plan_hdr_rederive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HdrRederiveInput {
+    pub(crate) current_is_hdr_or_gm: bool,
+    pub(crate) current_is_scrgb: bool,
+    pub(crate) hdr_usable: bool,
+    pub(crate) has_nav_current: bool,
+    pub(crate) has_session: bool,
+    pub(crate) last_cache_is_hdr_or_gm: bool,
+    pub(crate) preload_loading: bool,
+    pub(crate) preload_is_hdr_or_gm: bool,
+    pub(crate) preload_activating: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HdrRederiveAction {
+    None,
+    Refresh,
+    ReopenCurrent,
+    ClearVirtual,
+    SupersedeVirtual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HdrRederivePlan {
+    pub(crate) drop_last_cache: bool,
+    pub(crate) drop_preload: bool,
+    pub(crate) action: HdrRederiveAction,
+}
+
+/// Pure decision for HDR master invalidation when `HdrDisplayCap` changes
+/// (e.g. `211.2 -> 942.857 -> 211.2` peak transitions, OS HDR toggle, or AC
+/// surface latch):
+/// - Drops any HDR/gain-map `last_cache`.
+/// - Drops any HDR/gain-map `preload` AND any **in-flight** (`Loading`) preload
+///   so an unarrived preload spawned under the old `DecodeEnv` cannot land a
+///   stale SDR or stale HDR master after the display state already changed.
+/// - If the user had already navigated onto that dropped in-flight preload
+///   (`preload_activating`), re-opens `nav_current` under the new `DecodeEnv`.
+/// - Refreshes a displayed `F16ScRgbHdr` master (or a displayed gain-map SDR
+///   base when `hdr_usable` becomes true), leaves an already-SDR-base display
+///   untouched when `!hdr_usable`, re-opens an in-flight foreground file
+///   decode, and clears/supersedes virtual HDR frames when `!hdr_usable`.
+pub(crate) fn plan_hdr_rederive(input: HdrRederiveInput) -> HdrRederivePlan {
+    plan_master_rederive_core(MasterRederiveCoreInput {
+        current_needs_rederive: input.current_is_scrgb
+            || (input.current_is_hdr_or_gm && input.hdr_usable),
+        current_virtual_must_clear: input.current_is_scrgb && !input.hdr_usable,
+        in_flight_virtual_must_supersede: !input.hdr_usable,
+        has_nav_current: input.has_nav_current,
+        has_session: input.has_session,
+        last_cache_stale: input.last_cache_is_hdr_or_gm,
+        preload_loading: input.preload_loading,
+        preload_stale: input.preload_is_hdr_or_gm,
+        preload_activating: input.preload_activating,
+    })
+}
+
+/// Re-derive HDR gain-map masters when display HDR capability changes
+/// (OS HDR toggle, SDR brightness slider change, dynamic laptop peak transition
+/// `211.2 <-> 942.857`, monitor move, or AC surface latch): drops stale caches
+/// and in-flight preloads/decodes and reloads HDR/gain-map images under the
+/// updated `DecodeEnv`. Ordinary idle SDR/WCG images without a gain map (and
+/// already-SDR-base frames when HDR becomes unusable) are untouched.
+fn rederive_hdr_masters(owner: HWND) {
+    execute_master_rederive(
+        owner,
+        |state| {
+            let is_hdr_or_gm = |frame: &crate::pixels::PixelFrame| {
+                frame.content_space == crate::transform_stage::ContentSpace::F16ScRgbHdr
+                    || frame.has_gain_map()
+            };
+            plan_hdr_rederive(HdrRederiveInput {
+                current_is_hdr_or_gm: state
+                    .image
+                    .as_ref()
+                    .is_some_and(|img| is_hdr_or_gm(img.surface().master())),
+                current_is_scrgb: current_content_class(state)
+                    == crate::transform_stage::ContentSpace::F16ScRgbHdr,
+                hdr_usable: crate::transform_stage::Backend::from_effective(state.gpu_kind)
+                    == crate::transform_stage::Backend::Hardware
+                    && !state.ac_surface_latched
+                    && !crate::gpu::hdr_disable_override()
+                    && state.display_query.hdr.headroom_stops() > 0.0,
+                has_nav_current: state.nav_current.is_some(),
+                has_session: state.session.is_some(),
+                last_cache_is_hdr_or_gm: state
+                    .last_cache
+                    .as_ref()
+                    .is_some_and(|c| is_hdr_or_gm(c.image.surface().master())),
+                preload_loading: state
+                    .preload
+                    .as_ref()
+                    .is_some_and(|s| s.state == PreloadState::Loading),
+                preload_is_hdr_or_gm: state.preload.as_ref().is_some_and(|slot| {
+                    slot.image
+                        .as_ref()
+                        .is_some_and(|i| is_hdr_or_gm(i.surface()))
+                }),
+                preload_activating: state.preload.as_ref().is_some_and(|s| s.activate_on_load),
+            })
+        },
+        "riviv: HDR display state changed — scRGB HDR virtual frame invalidated; display cleared",
+        "riviv: HDR display state changed — in-flight virtual load superseded (pre-transition headroom)",
+    );
 }
 
 /// Ctrl+Alt+0 — toggle the temporary 1:1 pixel-exact mode (upstream
@@ -4665,7 +5070,7 @@ pub(crate) fn request_open(hwnd: HWND, path: &OsStr, origin: OpenOrigin<'_>) {
 /// term back for the SVG arm alone — the raster serves the fit display,
 /// so it snapshots at request time like every other term here.)
 fn decode_env(state: &WindowState) -> DecodeEnv {
-    DecodeEnv {
+    let env = DecodeEnv {
         background: state.config.windowed_bg(),
         icm: state.config.icm != 0,
         backend: crate::transform_stage::Backend::from_effective(state.gpu_kind),
@@ -4680,7 +5085,36 @@ fn decode_env(state: &WindowState) -> DecodeEnv {
         // `viewport_and_src` does; a blank/missing child yields (0, 0),
         // which the SVG arm maps to its default face).
         viewport: decode_viewport(state),
+        // #241 (ADR 0011): display HDR headroom in log2 stops above SDR
+        // reference white. Zero on WARP, AC-latched sessions, SDR, WCG-only
+        // ACM (`activeColorMode != 2`), or when `RIVIV_HDR_DISABLE=1` (opt-in
+        // SDR comparison diagnostic), so gain-map HEICs decode straight to
+        // their SDR base there.
+        hdr_headroom_stops: if crate::transform_stage::Backend::from_effective(state.gpu_kind)
+            == crate::transform_stage::Backend::Hardware
+            && !state.ac_surface_latched
+            && !crate::gpu::hdr_disable_override()
+        {
+            state.display_query.hdr.headroom_stops()
+        } else {
+            0.0
+        },
+    };
+    if crate::gpu::hdr_diag_level() >= 1 {
+        eprintln!(
+            "riviv-diag: decode_env backend={:?} icm={} wide_allowed={} ac_latched={} hdr_active={} peak={} sdr_white={} mscale={} headroom={:.3}",
+            env.backend,
+            env.icm,
+            env.wide_allowed,
+            state.ac_surface_latched,
+            state.display_query.hdr.hdr_active,
+            state.display_query.hdr.peak_nits,
+            state.display_query.hdr.sdr_white_nits,
+            state.display_query.hdr.sdr_white_mscale,
+            env.hdr_headroom_stops,
+        );
     }
+    env
 }
 
 /// The SVG snapshot's viewport read: the view child's client area, or
@@ -6483,6 +6917,19 @@ fn on_load_replies(hwnd: HWND) {
                             );
                             if state.displayed_from == Some(session_id) && !displayed_before_reply {
                                 adopted_new_image = true;
+                                if crate::gpu::hdr_diag_level() >= 1
+                                    && let Some(img) = state.image.as_ref()
+                                {
+                                    let m = img.surface().master();
+                                    eprintln!(
+                                        "riviv-diag: adopted dims={}x{} space={:?} has_gain_map={} frame_gen={}",
+                                        m.width,
+                                        m.height,
+                                        m.content_space,
+                                        m.has_gain_map(),
+                                        state.frame_gen,
+                                    );
+                                }
                                 state.path = Some(session_path.clone());
                                 // Arm the animation first-frame paint
                                 // handshake (#76): the paint that renders
@@ -10578,6 +11025,30 @@ pub(crate) fn run() -> Result<(), String> {
             gpu.set_effect_chain(chain);
         }
         establish_output_identity(state);
+        if crate::gpu::hdr_diag_level() >= 1 {
+            let hdr = state.display_query.hdr;
+            eprintln!(
+                "riviv-diag: startup req={} eff={:?} icm={} bg={:?} chain=(s={},wb={},c={}) preload={} cache_last={} ac={:?} query={:?} hdr_active={} peak={} sdr_white={} mscale={} headroom={:.3} view={}x{}",
+                request.to_ini(),
+                state.gpu_kind,
+                state.config.icm,
+                state.config.windowed_bg(),
+                state.config.sharpen,
+                state.config.white_balance,
+                state.config.contrast,
+                state.config.preload_next,
+                state.config.cache_last,
+                state.display_query.ac,
+                state.display_query.query,
+                hdr.hdr_active,
+                hdr.peak_nits,
+                hdr.sdr_white_nits,
+                hdr.sdr_white_mscale,
+                hdr.headroom_stops(),
+                view_w,
+                view_h,
+            );
+        }
     }
     // #132/#134: arm the display-freshness timer — the load-bearing
     // hot-reload channel (probe P5: profile writes broadcast nothing
@@ -11246,5 +11717,549 @@ mod tests {
             dpi_change_target_rect(false, false, false, &suggested),
             Some(suggested)
         );
+    }
+
+    // ---- #241 HDR peak transition (211.2 -> 942.857 -> 211.2) & in-flight guards ----
+
+    #[test]
+    fn display_intent_folds_transient_scrgb_direct_to_scaled_blank_when_headroom_drops() {
+        use crate::display_profile::{DxgiHdrOutput, compute_hdr_cap};
+        use crate::transform_stage::{DisplayArm::*, OutputSurface::*};
+
+        let low = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750), // 220 nit
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 211,
+            }),
+        );
+        let high = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 943,
+            }),
+        );
+        let acm_sdr = compute_hdr_cap(Some(0x3), Some(1), Some(2750), None);
+
+        // Low (211 <= 220): headroom=0, hdr_white_mscale=2750 -> P3ToScRgb stays 2.75x.
+        assert_eq!(low.headroom_stops(), 0.0);
+        assert_eq!(low.effective_white_mscale(), 0);
+        assert_eq!(low.hdr_white_mscale(), 2750);
+        assert_eq!(
+            resolve_display_intent_for_hdr(P3ToScRgb, AcScRgb, low),
+            (P3ToScRgb, 2750)
+        );
+        // Transient race (943 -> 211 before re-decode lands): ScRgbDirect must fold
+        // to WideBlank at 2750 rather than passing (ScRgbDirect, 0) and tripping
+        // ac_surface_latched permanently.
+        assert_eq!(
+            resolve_display_intent_for_hdr(ScRgbDirect, AcScRgb, low),
+            (WideBlank, 2750)
+        );
+        // High (943 > 220): ScRgbDirect runs at 2750.
+        assert_eq!(
+            resolve_display_intent_for_hdr(ScRgbDirect, AcScRgb, high),
+            (ScRgbDirect, 2750)
+        );
+        // ACM-SDR (WCG-only): P3ToScRgb stays unscaled (0), transient ScRgbDirect -> WideBlank 0.
+        assert_eq!(
+            resolve_display_intent_for_hdr(P3ToScRgb, AcScRgb, acm_sdr),
+            (P3ToScRgb, 0)
+        );
+        assert_eq!(
+            resolve_display_intent_for_hdr(ScRgbDirect, AcScRgb, acm_sdr),
+            (WideBlank, 0)
+        );
+        // Legacy face never carries HDR white scale.
+        assert_eq!(
+            resolve_display_intent_for_hdr(Direct, Legacy, high),
+            (Direct, 0)
+        );
+        assert_eq!(
+            resolve_display_intent_for_hdr(SrgbToDisplay, Legacy, high),
+            (SrgbToDisplay, 0)
+        );
+    }
+
+    #[test]
+    fn hdr_rederive_plan_invalidates_stale_caches_and_in_flight_preloads_across_peak_transitions() {
+        use crate::display_profile::{DxgiHdrOutput, compute_hdr_cap};
+
+        let low = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 211,
+            }),
+        );
+        let low_jitter = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 212,
+            }),
+        );
+        let high = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 943,
+            }),
+        );
+        assert!(!hdr_decode_inputs_changed(low, low_jitter));
+        assert!(hdr_decode_inputs_changed(low, high));
+        assert!(hdr_decode_inputs_changed(high, low));
+
+        // 1. Low (211) -> High (943) with gain-map SDR base on screen + stale SDR last_cache
+        //    + in-flight preload: must drop both caches and Refresh (never reuse old SDR cache).
+        let p_low_to_high = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: true,
+            current_is_scrgb: false,
+            hdr_usable: true,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: true,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert!(p_low_to_high.drop_last_cache);
+        assert!(p_low_to_high.drop_preload);
+        assert_eq!(p_low_to_high.action, HdrRederiveAction::Refresh);
+
+        // 2. High (943) -> Low (211) with F16ScRgbHdr on screen: Refresh back to P3 SDR base.
+        let p_high_to_low = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: true,
+            current_is_scrgb: true,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: false,
+            preload_is_hdr_or_gm: true,
+            preload_activating: false,
+        });
+        assert!(p_high_to_low.drop_last_cache);
+        assert!(p_high_to_low.drop_preload);
+        assert_eq!(p_high_to_low.action, HdrRederiveAction::Refresh);
+
+        // 3. Ordinary SDR photo on screen, but an in-flight preload (image not yet arrived)
+        //    is decoding under the old DecodeEnv: MUST drop preload so it cannot park stale
+        //    HDR/SDR frames; if user already navigated onto it (`preload_activating`), Reopen.
+        let p_inflight_preload = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: true,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert!(p_inflight_preload.drop_preload);
+        assert_eq!(p_inflight_preload.action, HdrRederiveAction::None);
+
+        let p_activating_preload = plan_hdr_rederive(HdrRederiveInput {
+            preload_activating: true,
+            ..HdrRederiveInput {
+                current_is_hdr_or_gm: false,
+                current_is_scrgb: false,
+                hdr_usable: true,
+                has_nav_current: true,
+                has_session: false,
+                last_cache_is_hdr_or_gm: false,
+                preload_loading: true,
+                preload_is_hdr_or_gm: false,
+                preload_activating: false,
+            }
+        });
+        assert!(p_activating_preload.drop_preload);
+        assert_eq!(
+            p_activating_preload.action,
+            HdrRederiveAction::ReopenCurrent
+        );
+
+        // 4. In-flight foreground decode (file or virtual) during state flip:
+        //    file re-opens with new DecodeEnv; virtual load superseded when !hdr_usable.
+        let p_inflight_file = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: true,
+            has_nav_current: true,
+            has_session: true,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: false,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert_eq!(p_inflight_file.action, HdrRederiveAction::ReopenCurrent);
+
+        let p_inflight_virtual = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: false,
+            has_nav_current: false,
+            has_session: true,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: false,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert_eq!(
+            p_inflight_virtual.action,
+            HdrRederiveAction::SupersedeVirtual
+        );
+
+        // 5. Ordinary idle SDR/P3 photo without gain map or in-flight work: untouched.
+        let p_idle = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: true,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: false,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert!(!p_idle.drop_last_cache);
+        assert!(!p_idle.drop_preload);
+        assert_eq!(p_idle.action, HdrRederiveAction::None);
+    }
+
+    #[test]
+    fn stack_recovery_rederive_kind_unifies_device_loss_rebuild_and_surface_recovery() {
+        use crate::display_profile::{DxgiHdrOutput, compute_hdr_cap};
+
+        let hdr_high = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 943,
+            }),
+        );
+        let hdr_low = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 211,
+            }),
+        );
+        let hdr_low_jitter = compute_hdr_cap(
+            Some(0x3),
+            Some(2),
+            Some(2750),
+            Some(DxgiHdrOutput {
+                is_hdr_colorspace: true,
+                max_luminance_nits: 212,
+            }),
+        );
+        let sdr_off = compute_hdr_cap(Some(0x1), Some(0), None, None);
+
+        // 1. Escalation onto WARP always picks Wide once (never double-fires Hdr),
+        //    even when AC also latches and HDR drops simultaneously.
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::Warp,
+                false,
+                true,
+                hdr_high,
+                sdr_off,
+            ),
+            MasterRederiveKind::Wide
+        );
+
+        // 2. Hardware recovery where AC creation fails and newly latches AC off
+        //    while staying Hardware must trigger Hdr re-derivation (even with unchanged HDR).
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                true,
+                hdr_high,
+                hdr_high,
+            ),
+            MasterRederiveKind::Hdr
+        );
+
+        // 3. Subsequent surface reconciliation after AC is ALREADY latched must not
+        //    re-trigger re-derivation (prevents double refresh).
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                true,
+                true,
+                hdr_high,
+                hdr_high,
+            ),
+            MasterRederiveKind::None
+        );
+
+        // 4. Hardware device-loss recovery observing HDR off or headroom shift
+        //    triggers Hdr re-derivation even when AC stayed unlatched.
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                false,
+                hdr_high,
+                hdr_low,
+            ),
+            MasterRederiveKind::Hdr
+        );
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                false,
+                hdr_high,
+                sdr_off,
+            ),
+            MasterRederiveKind::Hdr
+        );
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                false,
+                hdr_low,
+                hdr_high,
+            ),
+            MasterRederiveKind::Hdr
+        );
+
+        // 5. Steady Hardware recovery or zero-headroom peak jitter needs no re-decode.
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                false,
+                hdr_high,
+                hdr_high,
+            ),
+            MasterRederiveKind::None
+        );
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::D2d,
+                RendererKind::D2d,
+                false,
+                false,
+                hdr_low,
+                hdr_low_jitter,
+            ),
+            MasterRederiveKind::None
+        );
+
+        // 6. Same-kind WARP rebuild is not a flip to WARP.
+        assert_eq!(
+            stack_recovery_rederive_kind(
+                RendererKind::Warp,
+                RendererKind::Warp,
+                false,
+                false,
+                sdr_off,
+                sdr_off,
+            ),
+            MasterRederiveKind::None
+        );
+    }
+
+    #[test]
+    fn ac_face_failure_drain_action_rederives_hdr_and_repaints_on_first_latch_only() {
+        assert_eq!(
+            ac_face_failure_drain_action(false),
+            DrainAction::RederiveHdrAndRepaint
+        );
+        assert_eq!(ac_face_failure_drain_action(true), DrainAction::None);
+    }
+
+    #[test]
+    fn ac_latch_with_non_hdr_p3_or_sdr_on_display_cleans_hdr_caches_and_loading_preloads() {
+        // Counterexample 1: Ordinary P3 (non-HDR) on screen when AC fails (`hdr_usable=false`),
+        // while `last_cache` and `preload` hold ready HDR frames — both must be dropped so
+        // navigating back/next can never activate an undisplayable F16ScRgbHdr, while the
+        // displayed P3 stays untouched to reconcile onto Legacy.
+        let p_p3_with_ready_hdr = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: false,
+            preload_is_hdr_or_gm: true,
+            preload_activating: false,
+        });
+        assert!(p_p3_with_ready_hdr.drop_last_cache);
+        assert!(p_p3_with_ready_hdr.drop_preload);
+        assert_eq!(p_p3_with_ready_hdr.action, HdrRederiveAction::None);
+
+        // Counterexample 2: Gain-map HEIC already displayed as SDR base P3
+        // (`current_is_hdr_or_gm=true, current_is_scrgb=false`) when AC latches off
+        // (`hdr_usable=false`): must NOT needlessly refresh the already-SDR P3 image,
+        // while still dropping stale HDR caches and in-flight Loading preload.
+        let p_gm_sdr_base_ac_latch = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: true,
+            current_is_scrgb: false,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: true,
+            preload_loading: true,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert!(p_gm_sdr_base_ac_latch.drop_last_cache);
+        assert!(p_gm_sdr_base_ac_latch.drop_preload);
+        assert_eq!(p_gm_sdr_base_ac_latch.action, HdrRederiveAction::None);
+
+        // Counterexample 3: Ordinary P3 on screen while user navigated onto a Loading
+        // preload (`activate_on_load=true`) spawned before AC latched: must drop preload
+        // and ReopenCurrent under the new non-HDR DecodeEnv without blanking the P3 display.
+        let p_p3_with_activating_preload = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: false,
+            current_is_scrgb: false,
+            hdr_usable: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: true,
+            preload_is_hdr_or_gm: false,
+            preload_activating: true,
+        });
+        assert!(!p_p3_with_activating_preload.drop_last_cache);
+        assert!(p_p3_with_activating_preload.drop_preload);
+        assert_eq!(
+            p_p3_with_activating_preload.action,
+            HdrRederiveAction::ReopenCurrent
+        );
+
+        // Counterexample 4: Virtual F16ScRgbHdr on screen when AC latches off (`!hdr_usable`)
+        // cannot be re-decoded from a consumed stream and must clear instead of sticking WideBlank.
+        let p_virtual_hdr_clear = plan_hdr_rederive(HdrRederiveInput {
+            current_is_hdr_or_gm: true,
+            current_is_scrgb: true,
+            hdr_usable: false,
+            has_nav_current: false,
+            has_session: false,
+            last_cache_is_hdr_or_gm: false,
+            preload_loading: false,
+            preload_is_hdr_or_gm: false,
+            preload_activating: false,
+        });
+        assert_eq!(p_virtual_hdr_clear.action, HdrRederiveAction::ClearVirtual);
+    }
+
+    #[test]
+    fn wide_rederive_plan_drops_loading_preloads_and_reopens_activating_preload() {
+        // 1. Narrow SDR on display + background Loading preload (first frame not yet arrived,
+        //    so `preload_is_wide=false`): MUST still drop preload so pre-flip Hardware DecodeEnv
+        //    cannot land an F16P3/F16ScRgbHdr master on WARP, while keeping the narrow display.
+        let p_bg_loading = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_wide: false,
+            preload_loading: true,
+            preload_is_wide: false,
+            preload_activating: false,
+        });
+        assert!(!p_bg_loading.drop_last_cache);
+        assert!(p_bg_loading.drop_preload);
+        assert_eq!(p_bg_loading.action, HdrRederiveAction::None);
+
+        // 2. Narrow SDR on display + in-flight activating preload (`activate_on_load=true`):
+        //    must drop preload AND ReopenCurrent under the new WARP/narrow DecodeEnv so
+        //    the user's navigation is not silently swallowed.
+        let p_activating = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_wide: true,
+            preload_loading: true,
+            preload_is_wide: false,
+            preload_activating: true,
+        });
+        assert!(p_activating.drop_last_cache);
+        assert!(p_activating.drop_preload);
+        assert_eq!(p_activating.action, HdrRederiveAction::ReopenCurrent);
+
+        // 3. Narrow SDR on display + ready narrow caches: untouched.
+        let p_narrow_idle = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: false,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_wide: false,
+            preload_loading: false,
+            preload_is_wide: false,
+            preload_activating: false,
+        });
+        assert!(!p_narrow_idle.drop_last_cache);
+        assert!(!p_narrow_idle.drop_preload);
+        assert_eq!(p_narrow_idle.action, HdrRederiveAction::None);
+
+        // 4. Narrow SDR on display + in-flight virtual load: supersede virtual load.
+        let p_virtual_inflight = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: false,
+            has_nav_current: false,
+            has_session: true,
+            last_cache_is_wide: false,
+            preload_loading: false,
+            preload_is_wide: false,
+            preload_activating: false,
+        });
+        assert_eq!(
+            p_virtual_inflight.action,
+            HdrRederiveAction::SupersedeVirtual
+        );
+
+        // 5. Wide/HDR on display: Refresh for backing file, ClearVirtual for stdin:/clipboard:.
+        let p_wide_file = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: true,
+            has_nav_current: true,
+            has_session: false,
+            last_cache_is_wide: true,
+            preload_loading: false,
+            preload_is_wide: true,
+            preload_activating: false,
+        });
+        assert!(p_wide_file.drop_last_cache);
+        assert!(p_wide_file.drop_preload);
+        assert_eq!(p_wide_file.action, HdrRederiveAction::Refresh);
+
+        let p_wide_virtual = plan_wide_rederive(WideRederiveInput {
+            current_is_wide: true,
+            has_nav_current: false,
+            has_session: false,
+            last_cache_is_wide: false,
+            preload_loading: false,
+            preload_is_wide: false,
+            preload_activating: false,
+        });
+        assert_eq!(p_wide_virtual.action, HdrRederiveAction::ClearVirtual);
     }
 }

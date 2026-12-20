@@ -139,7 +139,7 @@ impl Surface {
             wide * high
                 * match self.master.content_space {
                     ContentSpace::Srgb => 4,
-                    ContentSpace::F16Srgb | ContentSpace::F16P3 => 8,
+                    ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => 8,
                 }
         ];
         match (self.master.content_space, clockwise) {
@@ -149,10 +149,10 @@ impl Surface {
             (ContentSpace::Srgb, false) => {
                 rotate_bgra_270_cw(&self.master.pixels, wide, high, &mut rotated);
             }
-            (ContentSpace::F16Srgb | ContentSpace::F16P3, true) => {
+            (ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr, true) => {
                 rotate_f16_90_cw(&self.master.pixels, wide, high, &mut rotated);
             }
-            (ContentSpace::F16Srgb | ContentSpace::F16P3, false) => {
+            (ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr, false) => {
                 rotate_f16_270_cw(&self.master.pixels, wide, high, &mut rotated);
             }
         }
@@ -167,6 +167,7 @@ impl Surface {
             // vector source dies with the edit (a re-raster would
             // un-rotate the display).
             svg: None,
+            has_gain_map: self.master.has_gain_map,
         };
         true
     }

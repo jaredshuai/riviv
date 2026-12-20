@@ -260,9 +260,8 @@ impl LevelCache {
         }
         let bytes_per_px = match space {
             ContentSpace::Srgb => 4u64,
-            // F16P3 rides the f16 price (ADR 0004 D2: the same halves
-            // layout, so every #144 budget derivation holds).
-            ContentSpace::F16Srgb | ContentSpace::F16P3 => 8,
+            // F16P3 and F16ScRgbHdr ride the f16 price (8 B/px halves).
+            ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => 8,
         };
         let bytes = wide as u64 * high as u64 * bytes_per_px;
         if bytes > self.lru.cap() {
@@ -270,10 +269,10 @@ impl LevelCache {
         }
         let data = match space {
             ContentSpace::Srgb => downscale_box(src, image_w as i32, image_h as i32, level),
-            // The box filter operates on encoded half values — the same
-            // semantics the F16Srgb arm has always had (the P3 TRC is
-            // an sRGB-shaped curve, ADR 0004 D2).
-            ContentSpace::F16Srgb | ContentSpace::F16P3 => {
+            // The box filter averages f16 channel values in f32 without
+            // clamping >1.0 or <0.0, so F16ScRgbHdr linear light averages
+            // accurately (even better than gamma-domain box averaging).
+            ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => {
                 downscale_box_f16(src, image_w as i32, image_h as i32, level)
             }
         };

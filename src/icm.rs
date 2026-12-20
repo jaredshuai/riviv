@@ -678,6 +678,30 @@ impl Transform {
         Some(halves)
     }
 
+    /// 16-bit gamma output directly as `[B, G, R]` u16 triplets (full
+    /// scale 65535), without quantizing to f16 — used by ISO 21496-1
+    /// gain-map HDR reconstruction so the base image enters linear
+    /// light at full 16-bit precision in Display P3 (or sRGB) without
+    /// premature f16 rounding or gamut clipping.
+    pub(crate) fn apply_bgr16(
+        &self,
+        width: u32,
+        height: u32,
+        src: FrameSrc<'_>,
+    ) -> Option<Vec<u16>> {
+        let mut bgr = vec![0u16; width as usize * height as usize * 3];
+        if let Err(gle) = self.translate16(width, height, src, &mut bgr) {
+            if !self.apply_failed.replace(true) {
+                eprintln!(
+                    "riviv: icm: {}: TranslateBitmapBits(BM_16b_RGB) failed (GLE={gle}) — falling back",
+                    self.shown
+                );
+            }
+            return None;
+        }
+        Some(bgr)
+    }
+
     /// Whether this transform's destination is the wide P3 container
     /// (#155) — the loader's wide-arm dispatch bit. `true` only after a
     /// successful [`Transform::retarget_wide`].
@@ -823,6 +847,35 @@ pub(crate) fn prepare(
                 transform.retarget_wide();
             }
             Some(transform)
+        }
+    }
+}
+
+/// Classification of an embedded ICC profile for HDR gain-map base
+/// linearization (ADR 0011). `None` from [`prepare_for_hdr`] means the
+/// ICC profile is invalid/non-RGB or WCS failed (caller falls back to
+/// SDR base rather than guessing primaries).
+pub(crate) enum HdrIccPlan {
+    /// Embedded ICC is sRGB-equivalent: base pixels are already in
+    /// sRGB/BT.709 (primaries=1, transfer=13).
+    SrgbEquivalent,
+    /// Embedded ICC is a foreign RGB profile transformed into either
+    /// Display-P3-D65 (`transform.destination_is_wide() == true`,
+    /// primaries=12, transfer=13) or sRGB (`false`, primaries=1,
+    /// transfer=13).
+    Transform(Transform),
+}
+
+/// Prepare an embedded ICC profile for ISO 21496-1 gain-map HDR
+/// reconstruction: validates RGB v2/v4, checks sRGB equivalence, and
+/// retargets foreign profiles to riviv's Display-P3-D65 container so
+/// wide-gamut colors survive into linear scRGB without sRGB clipping.
+pub(crate) fn prepare_for_hdr(blob: Vec<u8>, shown: &str) -> Option<HdrIccPlan> {
+    match probe_equivalence(blob, shown, "falling back to SDR base")? {
+        EquivalenceProbe::Equivalent => Some(HdrIccPlan::SrgbEquivalent),
+        EquivalenceProbe::Different(mut transform) => {
+            transform.retarget_wide();
+            Some(HdrIccPlan::Transform(transform))
         }
     }
 }

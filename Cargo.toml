@@ -28,6 +28,14 @@ resvg = "0.48.1"
 # ADR)。0.0.x 无 semver 承诺 → 精确锁,版本升级一律独立票;registry feature
 # 默认开(带 pixel decode),传递面 av1/heif/core 以探针树为准。
 oxideav-avif = "=0.0.15"
+# HEIC 手机静图首期与 ISO 21496-1 增益图 HDR(#241/ADR 0010 & ADR 0011):
+# 容器复用依赖树内已有的 oxideav-heif =0.0.13(关默认 feature,纯 standalone
+# 容器解析,零新编解码/压缩依赖),HEVC 静图解码用 heifer-hevc-dec =1.7.0
+# (纯 Rust 零依赖单叶 crate,MIT OR Apache-2.0,不引 heifer-isobmff /
+# heifer 顶层)。编解码器类体积破例已获批准，实测见 ADR 0010 D2。
+# 两项依赖均精确锁版，升级一律独立票。
+oxideav-heif = { version = "=0.0.13", default-features = false }
+heifer-hevc-dec = "=1.7.0"
 # 更新「下载+验签」信任锚(#237/ADR 0009):Ed25519 pinned-key 验签,纯逻辑层。
 # 零依赖单叶 crate;opt_size = 算术层 inline(never),舍速度换体积(单次更新
 # 非热路径);精确锁,版本升级一律独立票(spike #235 E2 实测 +30,208 B 探针口径)

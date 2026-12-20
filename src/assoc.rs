@@ -1027,6 +1027,8 @@ mod tests {
             assert_eq!(extension_index(&ext.to_ascii_uppercase()), Some(i));
         }
         assert_eq!(extension_index("avif"), None);
+        assert_eq!(extension_index("heic"), None);
+        assert_eq!(extension_index("heif"), None);
     }
 
     #[test]

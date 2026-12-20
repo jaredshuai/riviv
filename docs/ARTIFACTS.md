@@ -47,7 +47,9 @@
 | docs/adr/0007-winhttp-update-check.md | 设计与决策 | current | 规划者/更新机制扩展(O1 下载安装/O2 启动检查后继刀)时 | ADR:应用内更新检查 notify-only(#210;WinHTTP 静态导入,双臂 dumpbin 证据) |
 | docs/adr/0008-avif-oxideav-size-exception.md | 设计与决策 | current | 规划者/AVIF 依赖复议时 | ADR:AVIF 输入面 oxideav 体积破例(#220;2026-10-26 补登——原漏登,#235 spike 登记时发现) |
 | docs/adr/0009-trusted-download-install.md | 设计与决策 | current | 规划者/更新信任锚或密钥仪式复议时 | ADR:下载+验签+安装信任锚(#237;ed25519-compact 域分离+双形态安装+riviv-sign;#235 spike 裁决落案) |
-| smoke/ | 验证与观察 | current | 执行者/冒烟脚本增改时 | GUI 冒烟脚本 15 份(smoke173=故障注入矩阵,#172)+golden81/golden90 语料+README;QA 机器面主力(2026-09-29 卫生盘点补登) |
+| docs/adr/0010-heic-heifer-oxideav-heif.md | 设计与决策 | current | 规划者/HEIC 依赖或分期范围复议时 | ADR(已接受):HEIC 手机静图首期 oxideav-heif+heifer-hevc-dec 路线与编解码器类体积破例(#241;首期按开工评论 7883522410,含 HDR 最终实测 +672.50 KiB / 零新 DLL,2026-12-20 用户批准) |
+| docs/adr/0011-hdr-gainmap-scrgb-output.md | 设计与决策 | current | 规划者/HDR 输出或增益图范围复议时 | ADR(已接受):HEIC ISO 21496-1 增益图线性光重建与 Windows FP16 scRGB 真 HDR 输出及 SDR 回退(#241 扩 scope,较首期 SDR +100.50 KiB / 零新 crate 与 DLL,2026-12-20 用户批准) |
+| smoke/ | 验证与观察 | current | 执行者/冒烟脚本增改时 | GUI 冒烟脚本 16 份(含 smoke241-heic.ps1 #241、smoke173 故障注入矩阵 #172)+golden81/golden90 语料+README;QA 机器面主力 |
 | docs/spikes/s-fault-injection.md | 验证与观察 | current | 调查者/故障注入手段复议时 | 注入手段选型证据链:合成弦被忽略/TDR 框弃/PnP-VM 需提权→seam 定案(#172) |
 | docs/spikes/s1-platform-floor.md | 验证与观察 | current | 调查者/平台地板再评估时 | min-OS 钉死 1607 的导入表证据(#97) |
 | docs/spikes/s-svg.md | 验证与观察 | current | 调查者/SVG 复议时 | SVG=resvg-full 体积推迟结论(#97) |
@@ -59,6 +61,7 @@
 | docs/spikes/s-startup-update-check.md | 验证与观察 | current | 调查者/启动检查复议时 | 启动自动检查开题证据(#214;落地 #217/#218;2026-10-24 补登——原漏登,s-v6-chrome 登记时发现) |
 | docs/spikes/s-v6-chrome.md | 验证与观察 | current | 调查者/v6 主题化复议时 | Common-Controls v6 chrome 开题证据:manifest-only 激活/零新 DLL/视觉矩阵 13 面(四 Dialog 实测+Rename 未测)/度量漂移 1 项/合成探针阴性观察(#227;O1 拍板待用户) |
 | docs/spikes/s-trusted-download.md | 验证与观察 | current | 调查者/O1 下载安装后继刀复议时 | 下载+安装信任锚开题证据:CNG 双证据否决/纯 Rust 横评带数字/下载通道+端到端仪式实测/RELEASE 仪式与 portable 自替换推演 + 拍板项 P1-P4(#235) |
+| docs/spikes/s-heic.md | 验证与观察 | current | 调查者/HEIC 后续分期或依赖复议时 | HEIC 手机静图首期调研与整库实测证据:容器/解码选型、B1-B5 约束、8 样本/FFmpeg RGB 对照/峰值内存/首期 SDR +572.00 KiB 与含 HDR 总计 +672.50 KiB / dumpbin 零新 DLL / 匿名色彩审计摘要与人工 QA 清单(#241) |
 | docs/agents/triage-labels.md | 规则与术语 | current | 规划者/标签词汇变化时 | 五标签分诊词汇 |
 | docs/agents/domain.md | 规则与术语 | current | 规划者/文档架构变化时 | 单上下文+ADR 约定 |
 | docs/plan-26-association-nsis.md | 需求与验收 | reference | 书记员/历史留档 | #26 安装族历史规格;特性已交付,原位保留 |

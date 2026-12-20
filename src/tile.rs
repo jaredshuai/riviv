@@ -178,7 +178,7 @@ impl Rect {
 pub(crate) fn resident_bytes(space: ContentSpace, pixels: i64) -> u64 {
     let per_pixel = match space {
         ContentSpace::Srgb => 4u64,
-        ContentSpace::F16Srgb | ContentSpace::F16P3 => 8,
+        ContentSpace::F16Srgb | ContentSpace::F16P3 | ContentSpace::F16ScRgbHdr => 8,
     };
     (pixels.max(0) as u64).saturating_mul(per_pixel)
 }
